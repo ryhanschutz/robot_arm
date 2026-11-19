@@ -1,92 +1,105 @@
-<mujoco model="robot_arm_digital_twin">
-  <!-- Gêmeo Digital Completo (Mont3) — Servos MG90 (-90° a +90°) + Física de Contato e Bolinha.
-       Coordenadas das juntas extraídas dos eixos cilíndricos reais das malhas exportadas:
-       - J1 (Base -> Tampa, giro Z):          CAD=(-9.53, 2.36, 54.31)          -> STL pos="0.022828 0.051405 0.054312"
-       - J2 (Tampa -> Braço 1, giro X):       CAD=(2.50, 8.7746, 77.5862)       -> STL pos="0.034824 0.057804 0.077586"
-       - J3 (Braço 1 -> Braço 2, giro X):     CAD=(-9.3961, -36.9681, 123.3752) -> STL pos="0.022953 0.012061 0.123375"
-       - J4_esq (Base Garra -> Dedo Esq, Z):  CAD=(-18.3747, 44.7573, 113.5454) -> STL pos="0.013974 0.093787 0.113545"
-       - J4_dir (Base Garra -> Dedo Dir, Z):  CAD=(0.1253, 44.7573, 113.5454)   -> STL pos="0.032474 0.093787 0.113545"
+<mujoco model="robot_arm_digital_twin_cnc_a4">
+  <!-- Gêmeo Digital Completo (Mont3) — Maquete Física em Escala Real 1:1 sobre Folha A4 (297 x 210 mm)
+       Todos os modelos STL estão em escala 1:1000 (1 unidade STL = 1 mm real) com colisores sólidos ativos:
+       - Base e Elos do Robô: base_servo.stl, tampa.stl, braco_1.stl, braco_2.stl, base_garra.stl, garras
+       - Estação 1 (Esquerda, J1 = +75.8°): maquina_cnc_unificada.stl (CNC + Bancada + Plate Redondo integrado)
+       - Estação 2 (Frente, J1 = +31.8° a -34.0°): esteira_unificada.stl (Esteira + 2 Plates Redondos integrados)
+       - Estação 3 (Direita, J1 = -72.9°): pallet_unificado.stl (Pallet + Plate Redondo central integrado)
+       - Peça de Trabalho: motor_weg_unificado.stl (Motor WEG em escala 1:1 da maquete)
   -->
   <compiler angle="degree" meshdir="../meshes" autolimits="true"/>
   <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" cone="elliptic" impratio="10"/>
 
   <visual>
-    <headlight ambient="0.45 0.45 0.45" diffuse="0.75 0.75 0.75" specular="0.25 0.25 0.25"/>
+    <headlight ambient="0.45 0.45 0.45" diffuse="0.78 0.78 0.78" specular="0.28 0.28 0.28"/>
     <global offwidth="1280" offheight="960"/>
   </visual>
 
   <default>
-    <geom contype="0" conaffinity="0" friction="1.5 0.02 0.01" solref="0.008 1" solimp="0.95 0.99 0.001"/>
-    <!-- Amortecimento e inércia calibrados para movimento suave dos servos MG90 (baixa sensibilidade) -->
+    <!-- Por padrão, todas as geometrias são sólidas (contype="1" conaffinity="1") -->
+    <geom contype="1" conaffinity="1" friction="1.5 0.02 0.01" solref="0.008 1" solimp="0.95 0.99 0.001"/>
     <joint damping="0.16" armature="0.003" frictionloss="0.006"/>
-    <!-- Colisores físicos da garra totalmente invisíveis (group="4" e alpha=0) -->
     <default class="finger_pad">
       <geom type="capsule" size="0.0022" group="4" contype="1" conaffinity="1" rgba="0 0 0 0" friction="2.5 0.05 0.02" condim="4"/>
+    </default>
+    <default class="solid_proxy">
+      <geom type="box" group="4" contype="1" conaffinity="1" rgba="0 0 0 0"/>
     </default>
   </default>
 
   <asset>
-    <material name="azul_base"  rgba="0.04 0.34 0.70 1" specular="0.4" shininess="0.5"/>
-    <material name="azul_tampa" rgba="0.02 0.42 0.80 1" specular="0.4" shininess="0.5"/>
-    <material name="azul_elo1"  rgba="0.00 0.54 0.92 1" specular="0.5" shininess="0.6"/>
-    <material name="azul_elo2"  rgba="0.00 0.46 0.86 1" specular="0.5" shininess="0.6"/>
-    <material name="azul_garra" rgba="0.05 0.60 0.96 1" specular="0.5" shininess="0.6"/>
+    <!-- Paleta Industrial Schutz / WEG — Tudo em tons de Azul -->
+    <material name="azul_base"       rgba="0.04 0.34 0.70 1" specular="0.40" shininess="0.50"/>
+    <material name="azul_tampa"      rgba="0.02 0.42 0.80 1" specular="0.40" shininess="0.50"/>
+    <material name="azul_elo1"       rgba="0.00 0.54 0.92 1" specular="0.50" shininess="0.60"/>
+    <material name="azul_elo2"       rgba="0.00 0.46 0.86 1" specular="0.50" shininess="0.60"/>
+    <material name="azul_garra"      rgba="0.05 0.60 0.96 1" specular="0.50" shininess="0.60"/>
+    <material name="azul_cnc"        rgba="0.03 0.36 0.74 1" specular="0.45" shininess="0.55"/>
+    <material name="azul_cnc_mesa"   rgba="0.06 0.48 0.88 1" specular="0.50" shininess="0.60"/>
+    <material name="azul_motor"      rgba="0.00 0.52 0.94 1" specular="0.65" shininess="0.75"/>
+    <material name="azul_esteira"    rgba="0.04 0.32 0.66 1" specular="0.42" shininess="0.50"/>
+    <material name="azul_lona"       rgba="0.07 0.44 0.80 1" specular="0.30" shininess="0.40"/>
+    <material name="azul_rolo"       rgba="0.16 0.64 0.98 1" specular="0.55" shininess="0.65"/>
+    <material name="azul_pallet"     rgba="0.05 0.42 0.82 1" specular="0.38" shininess="0.45"/>
 
-    <mesh name="base_servo"     file="base_servo.stl"     scale="0.001 0.001 0.001"/>
-    <mesh name="tampa"          file="tampa.stl"          scale="0.001 0.001 0.001"/>
-    <mesh name="braco_1"        file="braco_1.stl"        scale="0.001 0.001 0.001"/>
-    <mesh name="braco_2"        file="braco_2.stl"        scale="0.001 0.001 0.001"/>
-    <mesh name="base_garra"     file="base_garra.stl"     scale="0.001 0.001 0.001"/>
-    <mesh name="garra_esquerda" file="garra_esquerda.stl" scale="0.001 0.001 0.001"/>
-    <mesh name="garra_direita"  file="garra_direita.stl"  scale="0.001 0.001 0.001"/>
+    <!-- Todas as malhas STL em escala real 1:1000 (1 unidade no STL = 1 mm na impressora 3D) -->
+    <mesh name="base_servo"            file="base_servo.stl"            scale="0.001 0.001 0.001"/>
+    <mesh name="tampa"                 file="tampa.stl"                 scale="0.001 0.001 0.001"/>
+    <mesh name="braco_1"               file="braco_1.stl"               scale="0.001 0.001 0.001"/>
+    <mesh name="braco_2"               file="braco_2.stl"               scale="0.001 0.001 0.001"/>
+    <mesh name="base_garra"            file="base_garra.stl"            scale="0.001 0.001 0.001"/>
+    <mesh name="garra_esquerda"        file="garra_esquerda.stl"        scale="0.001 0.001 0.001"/>
+    <mesh name="garra_direita"         file="garra_direita.stl"         scale="0.001 0.001 0.001"/>
+    <mesh name="maquina_cnc_unificada" file="maquina_cnc_unificada.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="esteira_unificada"     file="esteira_unificada.stl"     scale="0.001 0.001 0.001"/>
+    <mesh name="pallet_unificado"      file="pallet_unificado.stl"      scale="0.001 0.001 0.001"/>
+    <mesh name="motor_weg_unificado"   file="motor_weg_unificado.stl"   scale="0.001 0.001 0.001"/>
   </asset>
 
   <worldbody>
-    <light pos="0.1 -0.2 0.5" dir="0 0.3 -1" diffuse="0.8 0.8 0.8"/>
-    <geom name="chao" type="plane" pos="0 0 0.030236" size="0.5 0.5 0.01" contype="1" conaffinity="1" rgba="0.88 0.88 0.88 1" friction="1.5 0.08 0.04" solref="0.012 1.2"/>
+    <light pos="0.10 -0.20 0.55" dir="0 0.3 -1" diffuse="0.82 0.84 0.88"/>
+    <light pos="-0.15 0.25 0.45" dir="0.2 -0.3 -1" diffuse="0.42 0.48 0.58"/>
 
-    <!-- Marcadores visuais sutis das zonas de coleta/soltura no chão -->
-    <geom name="zona_centro"   type="cylinder" pos="0.02355 0.1558 0.0303" size="0.016 0.0002" rgba="0.20 0.65 0.95 0.35"/>
-    <geom name="zona_esquerda" type="cylinder" pos="-0.0415 0.1310 0.0303" size="0.016 0.0002" rgba="0.25 0.80 0.40 0.35"/>
-    <geom name="zona_direita"  type="cylinder" pos="0.0878  0.1308 0.0303" size="0.016 0.0002" rgba="0.95 0.55 0.20 0.35"/>
+    <!-- Chão sólido da bancada + Folha A4 em escala real 1:1 (297 mm x 210 mm centrada em X=+3.1 mm, Y=+95.0 mm) -->
+    <geom name="chao" type="plane" pos="0 0 0.030236" size="0.5 0.5 0.01" contype="1" conaffinity="1" rgba="0.84 0.89 0.96 1" friction="1.5 0.08 0.04" solref="0.012 1.2"/>
+    <geom name="folha_a4_borda" type="box" pos="0.0031 0.0950 0.03030" size="0.1495 0.1060 0.00008" contype="0" conaffinity="0" rgba="0.10 0.38 0.75 1"/>
+    <geom name="folha_a4_papel" type="box" pos="0.0031 0.0950 0.03036" size="0.1485 0.1050 0.00008" contype="0" conaffinity="0" rgba="0.93 0.96 1.00 1"/>
 
-    <!-- Elo 0: Base fixa -->
+    <!-- ==================== ROBÔ MANIPULADOR 4-DOF SÓLIDO (qpos[0..4]) ==================== -->
     <body name="base" pos="0 0 0">
-      <geom type="mesh" mesh="base_servo" material="azul_base"/>
+      <geom name="base_geom" type="mesh" mesh="base_servo" material="azul_base" contype="1" conaffinity="1"/>
 
       <!-- Elo 1: Tampa giratória (J1 - Servo MG90 Base: -90° a +90° em Z) -->
       <body name="tampa" pos="0 0 0">
         <joint name="j1_base" type="hinge" axis="0 0 1" pos="0.022828 0.051405 0.054312" range="-90 90"/>
-        <geom type="mesh" mesh="tampa" material="azul_tampa"/>
+        <geom name="tampa_geom" type="mesh" mesh="tampa" material="azul_tampa" contype="1" conaffinity="1"/>
 
         <!-- Elo 2: Braço 1 (J2 - Servo MG90 Ombro: limite seguro -72° a +60° em X) -->
         <body name="braco_1" pos="0 0 0">
           <joint name="j2_ombro" type="hinge" axis="1 0 0" pos="0.034824 0.057804 0.077586" range="-72 60"/>
-          <geom type="mesh" mesh="braco_1" material="azul_elo1"/>
+          <geom name="braco_1_geom" type="mesh" mesh="braco_1" material="azul_elo1" contype="1" conaffinity="1"/>
 
           <!-- Elo 3: Braço 2 + Suporte da Garra (J3 - Servo MG90 Cotovelo: limite seguro -35° a +65° em X) -->
           <body name="braco_2" pos="0 0 0">
             <joint name="j3_cotovelo" type="hinge" axis="1 0 0" pos="0.022953 0.012061 0.123375" range="-35 65"/>
-            <geom type="mesh" mesh="braco_2"    material="azul_elo2"/>
-            <geom type="mesh" mesh="base_garra" material="azul_tampa"/>
+            <geom name="braco_2_geom"    type="mesh" mesh="braco_2"    material="azul_elo2"  contype="1" conaffinity="1"/>
+            <geom name="base_garra_geom" type="mesh" mesh="base_garra" material="azul_tampa" contype="1" conaffinity="1"/>
             <site name="grip_center" pos="0.02355 0.12649 0.10696" size="0.0025" group="4" rgba="0 0 0 0"/>
 
-            <!-- Dedo Esquerdo (J4_esq - Giro em +Z: 0° fechada view_mockup a +38° aberta) -->
+            <!-- Dedo Esquerdo (J4_esq - Giro em +Z: 0° fechada a +38° aberta) -->
             <body name="garra_esquerda" pos="0 0 0">
               <joint name="j4_garra_esq" type="hinge" axis="0 0 1" pos="0.013974 0.093787 0.113545" range="0 38"/>
-              <geom type="mesh" mesh="garra_esquerda" material="azul_garra"/>
-              <!-- Colisores invisíveis para preensão física estável da bolinha -->
+              <geom name="garra_esq_geom" type="mesh" mesh="garra_esquerda" material="azul_garra" contype="1" conaffinity="1"/>
               <geom class="finger_pad" fromto="0.016 0.108 0.1075 0.013 0.126 0.1075"/>
               <geom class="finger_pad" fromto="0.016 0.108 0.1170 0.013 0.126 0.1170"/>
               <geom class="finger_pad" fromto="0.013 0.126 0.1075 0.022 0.140 0.1075"/>
               <geom class="finger_pad" fromto="0.013 0.126 0.1170 0.022 0.140 0.1170"/>
             </body>
 
-            <!-- Dedo Direito (J4_dir - Giro em -Z: 0° fechada view_mockup a +38° aberta) -->
+            <!-- Dedo Direito (J4_dir - Giro em -Z: 0° fechada a +38° aberta) -->
             <body name="garra_direita" pos="0 0 0">
               <joint name="j4_garra_dir" type="hinge" axis="0 0 -1" pos="0.032474 0.093787 0.113545" range="0 38"/>
-              <geom type="mesh" mesh="garra_direita" material="azul_garra"/>
-              <!-- Colisores invisíveis para preensão física estável da bolinha -->
+              <geom name="garra_dir_geom" type="mesh" mesh="garra_direita" material="azul_garra" contype="1" conaffinity="1"/>
               <geom class="finger_pad" fromto="0.031 0.108 0.1075 0.034 0.126 0.1075"/>
               <geom class="finger_pad" fromto="0.031 0.108 0.1170 0.034 0.126 0.1170"/>
               <geom class="finger_pad" fromto="0.034 0.126 0.1075 0.025 0.140 0.1075"/>
@@ -97,20 +110,75 @@
       </body>
     </body>
 
-    <!-- Bolinha interativa para o desafio de pick-and-place -->
-    <body name="bolinha" pos="0.02355 0.1558 0.0410">
-      <joint name="bolinha_free" type="free" damping="0.0012"/>
-      <geom name="bolinha_geom" type="sphere" size="0.0105" mass="0.004" contype="1" conaffinity="1" rgba="1.0 0.45 0.05 1.0" friction="2.5 0.08 0.04" condim="4"/>
+    <!-- ==================== ESTAÇÃO 1: MÁQUINA CNC UNIFICADA SÓLIDA (ESQUERDA, J1 = +75.8°) ==================== -->
+    <body name="estacao_cnc" pos="-0.075 0.077 0.030236" euler="0 0 -14.66">
+      <!-- Malha STL unificada (CNC + Bancada + Plate Redondo + Fuso Guia) -->
+      <geom name="cnc_unificada_mesh" type="mesh" mesh="maquina_cnc_unificada" material="azul_cnc" contype="0" conaffinity="0"/>
+      <!-- Destaque visual do plate redondo integrado no topo da bancada (Z_local = 0.0280 m) -->
+      <geom name="cnc_prato"    type="cylinder" pos="0 0 0.02805" size="0.0125 0.00055" contype="0" conaffinity="0" material="azul_rolo"/>
+      <geom name="cnc_ponteira" type="cylinder" pos="-0.008 0.008 0.038" size="0.0012 0.004" contype="0" conaffinity="0" material="azul_rolo"/>
+      <!-- Colisores sólidos 3D decompostos (alinhados exatamente com a face frontal da CNC em X=-0.018 m) -->
+      <geom name="cnc_solid_bancada"  class="solid_proxy" pos="0 0 0.0139"          size="0.0155 0.0155 0.0139"/>
+      <geom name="cnc_solid_gabinete" class="solid_proxy" pos="-0.038 0.006 0.0138"  size="0.019 0.038 0.0138"/>
+      <geom name="cnc_solid_fundo"    class="solid_proxy" pos="-0.052 0.006 0.0415"  size="0.006 0.038 0.0415"/>
+      <geom name="cnc_solid_lat_dir"  class="solid_proxy" pos="-0.038 0.038 0.0415"  size="0.019 0.008 0.0415"/>
+      <geom name="cnc_solid_lat_esq"  class="solid_proxy" pos="-0.038 -0.030 0.0415" size="0.019 0.004 0.0415"/>
+      <geom name="cnc_solid_teto"     class="solid_proxy" pos="-0.038 0.006 0.0750"  size="0.019 0.038 0.0080"/>
+    </body>
+
+    <!-- ==================== ESTAÇÃO 2: ESTEIRA UNIFICADA SÓLIDA (FRENTE) ==================== -->
+    <!-- Vai da Entrada (-0.030, 0.138, 0.0480) [J1=+31.8°] até a Saída (+0.082, 0.138, 0.0480) [J1=-34.0°] -->
+    <body name="esteira" pos="0.026 0.138 0.030236">
+      <!-- Malha STL unificada sólida da Esteira Industrial com os 2 plates redondos -->
+      <geom name="esteira_unificada_mesh" type="mesh" mesh="esteira_unificada" material="azul_esteira" contype="1" conaffinity="1"/>
+      <geom name="esteira_lona_top" type="box" pos="0 0 0.0153" size="0.0668 0.0124 0.0025" contype="1" conaffinity="1" material="azul_lona"/>
+      <!-- Destaque visual dos 2 plates redondos integrados (Entrada X=-0.056 e Saída X=+0.056) e frisos móveis -->
+      <geom name="zona_esteira_in"  type="cylinder" pos="-0.056 0 0.01792" size="0.0105 0.00036" contype="0" conaffinity="0" material="azul_rolo"/>
+      <geom name="zona_esteira_out" type="cylinder" pos=" 0.056 0 0.01792" size="0.0105 0.00036" contype="0" conaffinity="0" material="azul_rolo"/>
+      <geom name="friso_1" type="box" pos="-0.045 0 0.01788" size="0.0012 0.0118 0.00028" contype="0" conaffinity="0" material="azul_rolo"/>
+      <geom name="friso_2" type="box" pos="-0.027 0 0.01788" size="0.0012 0.0118 0.00028" contype="0" conaffinity="0" material="azul_rolo"/>
+      <geom name="friso_3" type="box" pos="-0.009 0 0.01788" size="0.0012 0.0118 0.00028" contype="0" conaffinity="0" material="azul_rolo"/>
+      <geom name="friso_4" type="box" pos=" 0.009 0 0.01788" size="0.0012 0.0118 0.00028" contype="0" conaffinity="0" material="azul_rolo"/>
+      <geom name="friso_5" type="box" pos=" 0.027 0 0.01788" size="0.0012 0.0118 0.00028" contype="0" conaffinity="0" material="azul_rolo"/>
+      <geom name="friso_6" type="box" pos=" 0.045 0 0.01788" size="0.0012 0.0118 0.00028" contype="0" conaffinity="0" material="azul_rolo"/>
+    </body>
+
+    <!-- ==================== ESTAÇÃO 3: PALLET UNIFICADO SÓLIDO (DIREITA, J1 = -72.9°) ==================== -->
+    <body name="pallet" pos="0.118 0.080 0.030236" euler="0 0 -72.86">
+      <!-- Malha STL unificada sólida do Pallet + Plate Redondo central -->
+      <geom name="pallet_unificado_mesh" type="mesh" mesh="pallet_unificado" material="azul_pallet" contype="1" conaffinity="1"/>
+      <geom name="zona_pallet" type="cylinder" pos="0 0 0.01192" size="0.0115 0.00036" contype="0" conaffinity="0" material="azul_rolo"/>
+    </body>
+
+    <!-- ==================== PEÇA DE TRABALHO: MOTOR WEG UNIFICADO (motor_weg_unificado.stl) ==================== -->
+    <body name="motor_weg" pos="0.118 0.080 0.0485" euler="0 0 -72.86">
+      <joint name="motor_free" type="free" damping="0.002"/>
+      <!-- Malha STL unificada em escala 1:1 (mm) com colisor sólido no grupo 2 -->
+      <geom name="motor_weg_mesh" type="mesh" mesh="motor_weg_unificado" material="azul_motor" contype="2" conaffinity="2"/>
+      <geom name="motor_colisor" type="box" size="0.0085 0.0082 0.00634" mass="0.004" group="4" contype="2" conaffinity="2" rgba="0 0 0 0" friction="2.5 0.08 0.04" condim="4"/>
     </body>
   </worldbody>
+
+  <!-- Exclusão de auto-colisão entre elos adjacentes conectados por juntas do próprio robô -->
+  <contact>
+    <exclude body1="base"           body2="tampa"/>
+    <exclude body1="base"           body2="braco_1"/>
+    <exclude body1="tampa"          body2="braco_1"/>
+    <exclude body1="tampa"          body2="braco_2"/>
+    <exclude body1="braco_1"        body2="braco_2"/>
+    <exclude body1="braco_1"        body2="garra_esquerda"/>
+    <exclude body1="braco_1"        body2="garra_direita"/>
+    <exclude body1="braco_2"        body2="garra_esquerda"/>
+    <exclude body1="braco_2"        body2="garra_direita"/>
+    <exclude body1="garra_esquerda" body2="garra_direita"/>
+  </contact>
 
   <!-- Acoplamento por engrenagem entre os dois dedos da garra (abrem e fecham simetricamente) -->
   <equality>
     <joint joint1="j4_garra_dir" joint2="j4_garra_esq" polycoef="0 1 0 0 0" solref="0.004 1" solimp="0.98 0.995 0.0005"/>
   </equality>
 
-  <!-- Atuadores de posição calibrados para Servos MG90 com limites anti-colisão:
-       ctrlrange em radianos: J1 [-90°,+90°], J2 [-72°,+60°], J3 [-35°,+65°], J4 [0°,+38°] -->
+  <!-- Atuadores de posição calibrados para Servos MG90 com limites anti-colisão -->
   <actuator>
     <position name="servo_j1_base"     joint="j1_base"      kp="4.5" kv="0.30" forcerange="-0.50 0.50" ctrlrange="-1.5708 1.5708"/>
     <position name="servo_j2_ombro"    joint="j2_ombro"     kp="6.5" kv="0.38" forcerange="-0.65 0.65" ctrlrange="-1.2566 1.0472"/>
