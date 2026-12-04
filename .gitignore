@@ -74,3 +74,7 @@ sim/experiments/render*/
 cad/teste/
 models/experiments/
 sim/experiments/render_j1.py
+
+# ==================== VIDEOS BRUTOS ====================
+Mídia.MOV
+*.MOV
