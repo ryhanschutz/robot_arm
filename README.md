@@ -30,6 +30,30 @@
   </tr>
 </table>
 
+<br>
+
+### Protótipo 1 em Funcionamento (Robô Real)
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/images/prototipo1_corte1.gif" alt="Protótipo 1 em funcionamento - Parte 1" width="100%">
+      <br>
+      <sub><b>Protótipo 1 (Parte 1).</b> Movimentação inicial das juntas</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/images/prototipo1_corte2.gif" alt="Protótipo 1 em funcionamento - Parte 2" width="100%">
+      <br>
+      <sub><b>Protótipo 1 (Parte 2).</b> Operação contínua do braço</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/images/prototipo1_corte3.gif" alt="Protótipo 1 em funcionamento - Parte 3" width="100%">
+      <br>
+      <sub><b>Protótipo 1 (Parte 3).</b> Sequência final de movimentos</sub>
+    </td>
+  </tr>
+</table>
+
 </div>
 
 ---
