@@ -1,4 +1,4 @@
-"""Inicia o simulador diretamente no Modo Desafio (Loop infinito: pegar a bolinha e soltar no chão).
+"""Inicia o simulador diretamente no Modo Loop Industrial (CNC -> Esteira -> Pallet).
 
 Você pode alternar para o Modo Manual a qualquer momento clicando no botão do painel lateral
 ou pressionando a tecla [L] na janela 3D do MuJoCo.
@@ -13,4 +13,3 @@ if __name__ == "__main__":
     if "--desafio" not in sys.argv:
         sys.argv.insert(1, "--desafio")
     main()
-

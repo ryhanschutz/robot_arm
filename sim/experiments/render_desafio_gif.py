@@ -1,4 +1,5 @@
-"""Renderiza o GIF e o painel de etapas do Desafio Pick-and-Drop (pegar a bolinha e soltar no chão em loop).
+"""Renderiza o GIF e o painel de 6 etapas da Célula Robótica Industrial em Loop:
+(Pallet -> Máquina CNC -> Processo CNC -> Início da Esteira -> Deslocamento na Esteira -> Fim da Esteira -> Pallet).
 
 Gera:
   - docs/images/desafio_bolinha.gif
@@ -36,14 +37,14 @@ GIF_PATH = os.path.join(OUT_DIR, "desafio_bolinha.gif")
 PANEL_PATH = os.path.join(OUT_DIR, "painel_desafio_bolinha.png")
 
 try:
-    FONT = ImageFont.truetype("segoeui.ttf", 14)
+    FONT = ImageFont.truetype("segoeui.ttf", 13)
 except Exception:
     try:
-        FONT = ImageFont.truetype("arial.ttf", 14)
+        FONT = ImageFont.truetype("arial.ttf", 13)
     except Exception:
         FONT = ImageFont.load_default()
 
-W, H = 520, 400
+W, H = 560, 420
 FPS = 20
 
 model = mujoco.MjModel.from_xml_path(XML_DEFAULT)
@@ -57,36 +58,40 @@ ctrl.start()
 renderer = mujoco.Renderer(model, H, W)
 cam = mujoco.MjvCamera()
 cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-cam.lookat[:] = [0.025, 0.100, 0.068]
-cam.distance = 0.25
-cam.azimuth = 140
-cam.elevation = -24
+cam.lookat[:] = [0.015, 0.095, 0.068]
+cam.distance = 0.34
+cam.azimuth = 132
+cam.elevation = -27
 
 dt = model.opt.timestep
 steps_per_frame = int(round((1.0 / FPS) / dt))
 
-# Simula 2 ciclos completos (~10.8 s) para o GIF
-total_duration = 10.8
-n_frames = int(total_duration * FPS)
+# Simula 1 ciclo completo exato (até iniciar o Ciclo #2) para o GIF em loop perfeito
 frames = []
 stage_snapshots = {}
+snapshot_phases = [3, 4, 7, 8, 9, 11]
+max_frames = int(16.0 * FPS)
 
-for f in range(n_frames):
+for f in range(max_frames):
     for _ in range(steps_per_frame):
         cmd_deg = clamp_safe_workspace(*ctrl.step(dt))
         data.ctrl[:4] = np.radians(cmd_deg)
         mujoco.mj_step(model, data)
 
-    cam.azimuth = 138 + 12 * np.sin(2 * np.pi * f / n_frames)
+    if ctrl.cycle_count >= 2:
+        break
+
+    cam.azimuth = 132 + 6 * np.sin(2 * np.pi * f / 220.0)
     renderer.update_scene(data, camera=cam)
     img = Image.fromarray(renderer.render())
     draw = ImageDraw.Draw(img)
-    draw.rectangle([0, 0, W, 28], fill=(17, 24, 39))
-    draw.text((10, 5), ctrl.status_text, fill=(250, 204, 21), font=FONT)
+    draw.rectangle([0, 0, W, 28], fill=(12, 24, 48))
+    draw.text((10, 5), ctrl.status_text, fill=(56, 189, 248), font=FONT)
 
-    # Captura snapshots das 6 fases do Ciclo #1 para o painel estático
-    if ctrl.cycle_count == 1 and ctrl.phase_idx in (1, 2, 3, 4, 5, 6):
-        if ctrl.phase_time >= ctrl.phase_duration * 0.65 and ctrl.phase_idx not in stage_snapshots:
+    # Captura snapshots das 6 etapas principais do Ciclo #1 para o painel estático
+    if ctrl.cycle_count == 1 and ctrl.phase_idx in snapshot_phases:
+        target_ratio = 0.55 if ctrl.phase_idx == 8 else 0.85
+        if ctrl.phase_time >= ctrl.phase_duration * target_ratio and ctrl.phase_idx not in stage_snapshots:
             stage_snapshots[ctrl.phase_idx] = img.copy()
 
     frames.append(
@@ -104,9 +109,9 @@ frames[0].save(
 )
 print(f"GIF salvo em: {GIF_PATH} ({os.path.getsize(GIF_PATH)/1e6:.2f} MB, {len(frames)} frames)")
 
-if len(stage_snapshots) == 6:
+if len(stage_snapshots) == len(snapshot_phases):
     grid = Image.new("RGB", (W * 3, H * 2))
-    for idx, ph in enumerate([1, 2, 3, 4, 5, 6]):
+    for idx, ph in enumerate(snapshot_phases):
         col = idx % 3
         row = idx // 3
         grid.paste(stage_snapshots[ph], (col * W, row * H))
