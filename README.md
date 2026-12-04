@@ -102,7 +102,7 @@ flowchart TD
 
 ### Referencia de Calibracao Fisica (`0.0°` = Pose `view_mockup.py`)
 
-Para garantir correspondência exata entre o robô físico e o modelo virtual, a montagem mecânica dos chifres (*horns*) dos servos MG90 é realizada com todos os canais energizados em **`0.0°` (`1500 µs` / `Tick 307` em 12 bits a `50 Hz`)**, reproduzindo a geometria de [`sim/view_mockup.py`](sim/view_mockup.py):
+Para montar ou retornar à posição inicial, use o botão **HOME** no painel do `sim/simulador.py` ou pressione `Z`. O simulador move as juntas para `0.0°` e envia `ZERO` ao ESP32, que aplica **`1500 µs` (Tick 307 a `50 Hz`) nos quatro canais**. Com os servos energizados nessa posição, ajuste os *horns* para corresponder à geometria de [`sim/view_mockup.py`](sim/view_mockup.py):
 
 | Canal PCA9685 | Pino Wokwi | Junta no Modelo | Eixo | Pose Fisica de Montagem em `0.0°` (`1500 µs` / `Tick 307`) |
 |:---:|:---:|---|:---:|---|
@@ -114,6 +114,12 @@ Para garantir correspondência exata entre o robô físico e o modelo virtual, a
 ---
 
 ## Envelope de Seguranca Anti-Colisao e Limites de Sinais (MuJoCo e ESP32)
+
+### Controle de Rotinas (ABB Teach & Play) e Logs de Calibracao
+
+- **Rotinas estilo ABB (`GRAVAR` / `PLAY` / `LOOP 1x/∞`):** Permite movimentar os eixos manualmente com captura automática de trajetória e pausas, gerando o mapa completo `HOME -> Início -> Rotina -> Fim -> HOME` (salvo em `sim/rotina_abb.json`) com aproximação e recuo seguros.
+- **Logs de Calibracao (`LOG CAL` / tecla `C`):** Abre registrador de marcadores (`J1..J4 MIN/MAX/ZERO`, `TOQUE_CHAO`, `ALTURA_BOLINHA`, notas livres) e telemetria contínua CSV (`10 Hz`) em `sim/logs_calibracao/`, além de um **Modo Ensaio** opcional para testes físicos pontuais sem a trava de solo.
+- **Protecao de Solo e Sincronizacao Serial (`50 Hz`):** Tanto o gêmeo MuJoCo quanto a saída enviada ao ESP32 mantêm folga segura de **`8 mm`** no centro da garra (~2 mm na ponta dos dedos), com streaming a `50 Hz` (`20 ms`) e envio automático de `DIR:1,1,-1,1` ao conectar para alinhar o sentido do cotovelo `J3` sem dupla inversão.
 
 Embora um servomotor MG90 isolado aceite comandos entre `-90.0°` (`544 µs`) e `+90.0°` (`2400 µs`), a montagem mecânica em cadeia serial impõe duas classes de restrições físicas:
 1. **Limites Individuais por Junta**: Evitam interferência mecânica entre elos adjacentes, batente de fim de curso dos dedos da garra e colisão do Elo 1 com o solo em inclinações reversas extremas.
@@ -136,15 +142,15 @@ $$T_{\text{on}}(\theta_j) = \begin{cases} 1500 + \dfrac{\theta_j}{90^\circ}\,(24
 | Junta | Atuador MJCF | Limite Angular Minimo | Centro (Pose Zero) | Limite Angular Maximo | Faixa de Pulso Seguro (`50 Hz`) | Faixa de Ticks PCA9685 (`12-bit`) | Restricao Fisica determinante |
 |---|---|:---:|:---:|:---:|:---:|:---:|---|
 | **J1 Base** | `servo_j1_base` | `-90.0°` | `0.0°` | `+90.0°` | `544 µs .. 2400 µs` | `111 .. 492` | Curso nominal do servo MG90 em giro livre $Z$ |
-| **J2 Ombro** | `servo_j2_ombro` | `-72.0°` | `0.0°` | `+60.0°` | `735 µs .. 2100 µs` | `151 .. 430` | Curso frontal até coleta no solo (`-72°`) e limite traseiro do Elo 1 (`+60°`) |
-| **J3 Cotovelo** | `servo_j3_cotovelo` | `-35.0°` | `0.0°` | `+65.0°` | `1128 µs .. 2150 µs` | `231 .. 440` | Limite inferior na pose neutra (`-35°`) e recolhimento superior (`+65°`) |
+| **J2 Ombro** | `servo_j2_ombro` | `-76.0°` | `0.0°` | `+60.0°` | `690 µs .. 2100 µs` | `141 .. 430` | Curso frontal até próximo ao solo (`-76°`) e limite traseiro do Elo 1 (`+60°`) |
+| **J3 Cotovelo** | `servo_j3_cotovelo` | `-19.0°` | `0.0°` | `+30.0°` | `1298 µs .. 1800 µs` | `266 .. 369` | Limites físicos reais medidos no antebraço (`-19° .. +30°`) |
 | **J4 Garra** | `servo_j4_garra` | `0.0°` | `0.0°` | `+38.0°` | `1500 µs .. 1880 µs` | `307 .. 385` | Fechamento completo sem sobre-torque nas engrenagens (`0°`) até abertura total (`+38°`) |
 
 ### 2. Lei de Restricao Cinematica Acoplada ($J_3 \ge J_{3,\min}(J_2)$)
 
-Para qualquer ângulo comandado no ombro $J_2 \in [-72.0^\circ, +60.0^\circ]$, o ângulo mínimo permitido para o cotovelo $J_3$ é governado pela curva quadrática de proteção de solo:
+Para qualquer ângulo comandado no ombro $J_2 \in [-76.0^\circ, +60.0^\circ]$, quando $J_2 < -36^\circ$, o ângulo mínimo permitido para o cotovelo $J_3$ é governado pela curva quadrática de proteção de solo (`8 mm` no centro da garra):
 
-$$J_{3,\min}(J_2) = \operatorname{clip}\!\left(0.0051\,J_2^2 - 0.520\,J_2 - 35.2,\; -35.0^\circ,\; +65.0^\circ\right)$$
+$$J_{3,\min}(J_2) = \operatorname{clip}\!\left(0.00946\,J_2^2 - 0.1579\,J_2 - 36.96,\; -19.0^\circ,\; +30.0^\circ\right)$$
 
 - **Comportamento Automatico no Simulador e no ESP32**: Se o operador (via slider manual, teclado ou comando serial `S:`, `US:`, `PWM:`) abaixar o ombro $J_2$ para `-70.0°` enquanto $J_3$ estiver em `0.0°`, o filtro de segurança eleva automaticamente $J_3$ para `+26.2°` (`1791 µs` / `Tick 367`), fazendo a garra deslizar paralelamente ao solo com folga vertical positiva.
 - **Validacao Experimental**:
@@ -221,8 +227,11 @@ pip install -r requirements.txt
 
 | Tecla | Acao no Simulador |
 |:---:|---|
-| `Z` ou `0` | Calibra imediatamente todas as 4 juntas em `0.0°` (`1500 µs` / `Tick 307`) e envia `ZERO` ao ESP32 |
+| `Z` ou `0` | Move as juntas para **HOME** (`0.0°` / `1500 µs`) e envia `ZERO` ao ESP32 |
+| `T` / `P` / `O` | Inicia/para gravação de rotina ABB (`T`), executa (`P`) ou alterna Loop (`O`) |
+| `C` | Abre a janela de **Logs de Calibração** (`J1..J4 MIN/MAX/ZERO`, `TOQUE_CHAO`, CSV) |
 | `L` | Alterna em tempo real entre **Modo Manual** e **Modo Desafio (Loop Pick-and-Drop)** |
+| `M` | Alterna a **Manobra Coordenada** dentro do envelope seguro |
 | `R` | Reposiciona a esfera na zona central de coleta com velocidade nula |
 | `G` | Calcula a Cinemática Inversa 3D para a posição atual da esfera e move o braço até ela |
 | `1` / `2` | Decrementa / incrementa **J1 Base** em passos de `2.5°` |
@@ -280,10 +289,11 @@ Para executar a co-simulação **MuJoCo + Wokwi no VS Code**:
 
 | Comando Serial | Exemplo | Resposta / Comportamento no ESP32 |
 |---|---|---|
-| `ZERO` ou `0` | `ZERO` | Posiciona todas as 4 juntas em `0.0°` (`1500 µs` / `Tick 307`) para calibração de montagem |
+| `HOME` / `ZERO` / `0` | `ZERO` | Posiciona todas as 4 juntas em `0.0°` (`1500 µs` / `Tick 307`) para retorno à Home / montagem |
+| `MONTAGEM` | `MONTAGEM` | Aplica `1500 µs` diretamente nos quatro canais ignorando offsets e filtro anti-solo |
 | `STATUS` ou `?` | `STATUS` | Imprime tabela formatada com ângulo (`deg`), pulso (`us`), tick (`0..4095`) e estado I2C |
 | `j1,j2,j3,j4` | `0,-45,20,25` | Aplica ângulos em graus (com clamping anti-colisão) e imprime telemetria detalhada |
-| `S:j1,j2,j3,j4` | `S:0.0,-70.7,26.1,1.0` | Comando de *streaming* contínuo (`30 Hz`) enviado pelo MuJoCo (silencioso para baixa latência) |
+| `S:j1,j2,j3,j4` | `S:0.0,-70.7,26.1,1.0` | Comando de *streaming* contínuo (`50 Hz`) enviado pelo MuJoCo (silencioso para baixa latência) |
 | `US:u1,u2,u3,u4` | `US:1500,1200,1750,1800` | Define larguras de pulso em microssegundos (convertidas e validadas pelo filtro cinemático) |
 | `PWM:t1,t2,t3,t4` | `PWM:307,245,358,368` | Define ticks de 12 bits do PCA9685 (convertidos e validados pelo filtro cinemático) |
 | `FREQ:hz` | `FREQ:50` | Ajusta a frequência do oscilador do PCA9685 (`24..200 Hz`) e recalcula os ticks ativos |
