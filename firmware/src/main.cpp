@@ -40,6 +40,7 @@ static const uint8_t PCA9685_ADDR = 0x40;
 
 // Registradores internos do PCA9685
 static const uint8_t PCA9685_MODE1      = 0x00;
+static const uint8_t PCA9685_MODE2      = 0x01;
 static const uint8_t PCA9685_PRESCALE   = 0xFE;
 static const uint8_t PCA9685_LED0_ON_L  = 0x06;
 static const uint32_t PCA9685_OSC_CLOCK = 25000000UL; // 25 MHz
@@ -63,21 +64,23 @@ static const char*   JOINT_NAMES[NUM_JOINTS]    = {
     "J4_Garra"
 };
 
-// Limites angulares operacionais seguros de cada junta (em graus, calibrados contra colisão no MuJoCo):
+// Limites angulares operacionais seguros de cada junta (em graus, calibrados contra colisão no MuJoCo e limites físicos reais):
 //   J1 Base:     [-90.0°, +90.0°] -> [ 544 us .. 2400 us] -> [tick 111 .. 492]
-//   J2 Ombro:    [-72.0°, +60.0°] -> [ 735 us .. 2100 us] -> [tick 151 .. 430]
-//   J3 Cotovelo: [-35.0°, +65.0°] -> [1128 us .. 2150 us] -> [tick 231 .. 440]
-//   J4 Garra:    [  0.0°, +38.0°] -> [1500 us .. 1880 us] -> [tick 307 .. 385]
-static float jointMinDeg[NUM_JOINTS] = {-90.0f, -72.0f, -35.0f,  0.0f};
-static float jointMaxDeg[NUM_JOINTS] = {+90.0f, +60.0f, +65.0f, +38.0f};
+//   J2 Ombro:    [-76.0°, +60.0°] -> [ 690 us .. 2100 us] -> [tick 141 .. 430]
+//   J3 Cotovelo: [-19.0°, +30.0°] -> [1298 us .. 1800 us] -> [tick 266 .. 369] (Calibrado físico real)
+//   J4 Garra:    [  0.0°, +38.0°] -> [1500 us .. 1880 us] -> [tick 307 .. 385] (Fechada .. Aberta)
+static float jointMinDeg[NUM_JOINTS] = {-90.0f, -76.0f, -19.0f,  0.0f};
+static float jointMaxDeg[NUM_JOINTS] = {+90.0f, +60.0f, +30.0f, +38.0f};
 
 static float j3MinSafeForJ2(float j2Deg) {
-  float val = 0.0051f * (j2Deg * j2Deg) - 0.520f * j2Deg - 35.2f;
+  if (j2Deg >= -36.0f) return jointMinDeg[2];
+  float val = 0.00946f * (j2Deg * j2Deg) - 0.1579f * j2Deg - 36.96f;
   return constrain(val, jointMinDeg[2], jointMaxDeg[2]);
 }
 
 // Direção (+1 ou -1) e offset fino de calibração (em graus) por junta
-static float jointDir[NUM_JOINTS]    = {+1.0f, +1.0f, +1.0f, +1.0f};
+// J3 Cotovelo invertido (-1.0) para alinhar a rotação física real com o modelo 3D do MuJoCo
+static float jointDir[NUM_JOINTS]    = {+1.0f, +1.0f, -1.0f, +1.0f};
 static float jointOffset[NUM_JOINTS] = { 0.0f,  0.0f,  0.0f,  0.0f};
 
 // Estado atual das 4 juntas
@@ -112,13 +115,25 @@ static void pcaSetPWMFreq(float freqHz) {
   float prescaleval = ((float)PCA9685_OSC_CLOCK / (4096.0f * freqHz)) - 1.0f;
   uint8_t prescale = (uint8_t)floorf(prescaleval + 0.5f);
 
+  // 1. Lê MODE1 atual e entra em modo SLEEP para permitir alterar PRESCALE
   uint8_t oldmode = pcaReadReg(PCA9685_MODE1);
-  uint8_t sleepmode = (oldmode & 0x7F) | 0x10; // Entra em modo Sleep para alterar PRESCALE
+  uint8_t sleepmode = (oldmode & 0x7F) | 0x10; // bit 4 SLEEP = 1
   pcaWriteReg(PCA9685_MODE1, sleepmode);
+
+  // 2. Escreve o divisor de clock (prescaler)
   pcaWriteReg(PCA9685_PRESCALE, prescale);
-  pcaWriteReg(PCA9685_MODE1, oldmode);
+
+  // 3. Acorda o chip: zera o bit SLEEP (bit 4) e ativa Auto-Increment (bit 5 AI=1)
+  uint8_t wakemode = (oldmode & ~0x10) | 0x20;
+  pcaWriteReg(PCA9685_MODE1, wakemode);
+  delay(5); // Aguarda oscilador estabilizar (mínimo 500 us pelo datasheet)
+
+  // 4. Reinicia os timers PWM com Auto-Increment ativo
+  pcaWriteReg(PCA9685_MODE1, wakemode | 0x80); // bit 7 RESTART = 1
   delay(5);
-  pcaWriteReg(PCA9685_MODE1, oldmode | 0xA0);  // Auto-incremento ativo + Restart
+
+  // 5. Configura saídas em Totem-Pole (Push-Pull, OUTDRV=1), essencial para servos!
+  pcaWriteReg(PCA9685_MODE2, 0x04);
 }
 
 static void pcaSetChannelPWM(uint8_t channel, uint16_t onTick, uint16_t offTick) {
@@ -222,13 +237,45 @@ static void moveAllToZeroPose() {
   }
 }
 
+/** Posição de montagem: pulso central bruto em todos os canais, sem offsets ou envelope cinemático. */
+static void moveAllToAssemblyPose() {
+  for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+    currentDeg[j] = 0.0f;
+    currentUs[j] = MG90_CENTER_US;
+    currentTick[j] = pulseUsToTick(MG90_CENTER_US);
+    pcaSetChannelPWM(JOINT_CHANNELS[j], 0, currentTick[j]);
+  }
+}
+
 // ======================= RELATÓRIO E PARSER SERIAL =======================
 
+static void runDiagnosticSweep() {
+  Serial.println(F(">> [AUTO-TESTE] Movimentando juntas em +/-15 deg para teste visual..."));
+  for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+    Serial.printf("   Testando %s (CH%u)...\n", JOINT_NAMES[j], JOINT_CHANNELS[j]);
+    setJointAngleDeg(j, +15.0f);
+    delay(250);
+    setJointAngleDeg(j, -15.0f);
+    delay(250);
+    setJointAngleDeg(j, 0.0f);
+    delay(150);
+  }
+  Serial.println(F(">> [AUTO-TESTE] Concluido. Todos em 0.0 deg."));
+}
+
 static void printStatusTable() {
+  uint8_t m1 = pcaReadReg(PCA9685_MODE1);
+  uint8_t m2 = pcaReadReg(PCA9685_MODE2);
   Serial.println(F("\n==================== STATUS DO ROBO (ESP32 + PCA9685) ===================="));
   Serial.printf("I2C PCA9685 (0x40): %s | Frequencia PWM: %.1f Hz (Periodo: %.0f us)\n",
                 pcaConnected ? "CONECTADO" : "SEM RESPOSTA (verifique SDA=21, SCL=22)",
                 pwmFreqHz, 1000000.0f / pwmFreqHz);
+  Serial.printf("Registradores: MODE1=0x%02X (%s, %s) | MODE2=0x%02X (%s)\n",
+                m1,
+                (m1 & 0x10) ? "ALERTA: EM SLEEP" : "OSCILADOR ATIVO",
+                (m1 & 0x20) ? "AUTO-INC ON" : "AUTO-INC OFF",
+                m2,
+                (m2 & 0x04) ? "TOTEM-POLE (CORRETO)" : "OPEN-DRAIN");
   Serial.println(F("--------------------------------------------------------------------------"));
   Serial.println(F("Junta         | Canal | Angulo (graus) | Pulso (us) | Tick PWM (12b) | Dir/Off"));
   Serial.println(F("--------------------------------------------------------------------------"));
@@ -266,10 +313,25 @@ static void processSerialCommand(String line) {
   String upper = line;
   upper.toUpperCase();
 
-  // 1. Comando ZERO (calibração inicial igual ao view_mockup.py)
-  if (upper == "ZERO" || upper == "0" || upper == "RESET") {
+  // Posição dedicada para montagem dos horns: 1500 us em cada servo, sem offsets/filtros.
+  if (upper == "MONTAGEM" || upper == "ASSEMBLY") {
+    moveAllToAssemblyPose();
+    Serial.println(F("[OK] POSICAO DE MONTAGEM: 1500 us aplicados diretamente nos 4 canais."));
+    printStatusTable();
+    return;
+  }
+
+  // 1. Comando HOME / ZERO (calibração inicial igual ao view_mockup.py)
+  if (upper == "HOME" || upper == "CASA" || upper == "ZERO" || upper == "0" || upper == "RESET") {
     moveAllToZeroPose();
     Serial.println(F("[OK] Todos os 4 servos posicionados em 0.0 deg (1500 us / tick 307) — Pose view_mockup.py"));
+    printStatusTable();
+    return;
+  }
+
+  // 1.1 Comando TEST / SWEEP para checagem visual de movimento
+  if (upper == "TEST" || upper == "SWEEP") {
+    runDiagnosticSweep();
     printStatusTable();
     return;
   }

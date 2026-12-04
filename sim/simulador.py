@@ -24,6 +24,9 @@ import time
 import math
 import ctypes
 import argparse
+import json
+import csv
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 X64 = os.path.join(HERE, "x64")
@@ -57,12 +60,17 @@ P_J2 = np.array([0.034824, 0.057804, 0.077586])
 P_J3 = np.array([0.022953, 0.012061, 0.123375])
 P_GRIP0 = np.array([0.023550, 0.126490, 0.106960])
 Z_FLOOR = 0.030236
+IK_VISUAL_FLOOR_CLEARANCE = 0.008   # Folga de 8 mm no centro da garra (~2 mm na ponta dos dedos)
+HARDWARE_FLOOR_CLEARANCE = 0.008    # Mesma margem física fiel ao gêmeo digital sem bater no chão
 BALL_SPAWN_POS = np.array([0.02355, 0.1558, 0.0410])
+ROUTINE_FILE = os.path.join(HERE, "rotina_abb.json")
+CALIBRATION_DIR = os.path.join(HERE, "logs_calibracao")
+HOME_POSE_DEG = np.array([0.0, 0.0, 0.0, 0.0], dtype=float)
 
 # Limites operacionais seguros de cada junta (evitam colisão mecânica entre elos e contra a base/chão)
 J1_MIN_DEG, J1_MAX_DEG = -90.0, 90.0   # Base: 544 us .. 2400 us (tick 111 .. 492)
-J2_MIN_DEG, J2_MAX_DEG = -72.0, 60.0   # Ombro: 735 us .. 2100 us (tick 151 .. 430)
-J3_MIN_DEG, J3_MAX_DEG = -35.0, 65.0   # Cotovelo: 1128 us .. 2150 us (tick 231 .. 440)
+J2_MIN_DEG, J2_MAX_DEG = -76.0, 60.0   # Ombro: 690 us .. 2100 us (tick 141 .. 430) — alcança próximo ao solo
+J3_MIN_DEG, J3_MAX_DEG = -19.0, 30.0   # Cotovelo: limites físicos reais medidos [-19.0°, +30.0°]
 GARRA_MIN_DEG = 0.0                    # Garra fechada (0.0° = 1500 us / tick 307 = view_mockup.py)
 GARRA_MAX_DEG = 38.0                   # Garra aberta (+38.0° = 1880 us / tick 385)
 
@@ -75,23 +83,32 @@ MG90_MIN_US = 544.0      # -90.0° (tick ~111)
 MG90_CENTER_US = 1500.0  #   0.0° (tick 307 — Pose do view_mockup.py)
 MG90_MAX_US = 2400.0     # +90.0° (tick ~492)
 
+# Direção física dos 4 servos no ESP32 real (+1 normal, -1 invertido).
+# O simulador envia ângulos lógicos do MuJoCo e configura o ESP32 com DIR:1,1,-1,1 na conexão
+# para evitar dupla inversão e manter a proteção cinemática do firmware alinhada ao modelo 3D.
+PHYSICAL_SERVO_DIRS = [+1.0, +1.0, -1.0, +1.0]
+
 
 def j3_min_safe_for_j2(j2_deg: float) -> float:
     """Retorna o ângulo mínimo permitido para o cotovelo J3 em função do ombro J2
-    para garantir que a garra e o antebraço nunca colidam com o chão (folga >= 3.5 mm).
+    para manter pelo menos 8 mm de folga no centro da garra (~2 mm na ponta dos dedos).
     """
-    val = 0.0051 * (j2_deg * j2_deg) - 0.520 * j2_deg - 35.2
+    if j2_deg >= -36.0:
+        return J3_MIN_DEG
+    val = 0.00946 * (j2_deg * j2_deg) - 0.1579 * j2_deg - 36.96
     return max(J3_MIN_DEG, min(J3_MAX_DEG, val))
 
 
-def clamp_safe_workspace(j1_deg: float, j2_deg: float, j3_deg: float, j4_deg: float):
+def clamp_safe_workspace(j1_deg: float, j2_deg: float, j3_deg: float, j4_deg: float,
+                         enforce_floor: bool = True):
     """Aplica os limites individuais das 4 juntas e a restrição cinemática acoplada (J2, J3)
     contra colisão com o solo.
     """
     j1 = max(J1_MIN_DEG, min(J1_MAX_DEG, float(j1_deg)))
     j2 = max(J2_MIN_DEG, min(J2_MAX_DEG, float(j2_deg)))
-    j3_floor_min = j3_min_safe_for_j2(j2)
-    j3 = max(j3_floor_min, min(J3_MAX_DEG, float(j3_deg)))
+    j3 = max(J3_MIN_DEG, min(J3_MAX_DEG, float(j3_deg)))
+    if enforce_floor:
+        j3 = max(j3_min_safe_for_j2(j2), j3)
     j4 = max(GARRA_MIN_DEG, min(GARRA_MAX_DEG, float(j4_deg)))
     return j1, j2, j3, j4
 
@@ -109,13 +126,38 @@ def deg_to_pca9685(deg: float, freq_hz: float = PCA9685_FREQ_HZ):
     return pulse_us, tick
 
 
-def solve_ik_3d(x: float, y: float, z: float):
+def fk_grip_xyz(j1_deg: float, j2_deg: float, j3_deg: float) -> np.ndarray:
+    """Cinemática Direta analítica exata do centro da garra (idêntica ao site `grip_center`)."""
+    j1, j2, j3 = math.radians(j1_deg), math.radians(j2_deg), math.radians(j3_deg)
+    c3, s3 = math.cos(j3), math.sin(j3)
+    v3 = P_GRIP0 - P_J3
+    p = np.array([
+        P_J3[0] + v3[0],
+        P_J3[1] + c3 * v3[1] - s3 * v3[2],
+        P_J3[2] + s3 * v3[1] + c3 * v3[2],
+    ])
+
+    c2, s2 = math.cos(j2), math.sin(j2)
+    v2 = p - P_J2
+    p = np.array([
+        P_J2[0] + v2[0],
+        P_J2[1] + c2 * v2[1] - s2 * v2[2],
+        P_J2[2] + s2 * v2[1] + c2 * v2[2],
+    ])
+
+    c1, s1 = math.cos(j1), math.sin(j1)
+    dx, dy = p[0] - P_J1[0], p[1] - P_J1[1]
+    return np.array([P_J1[0] + c1 * dx - s1 * dy, P_J1[1] + s1 * dx + c1 * dy, p[2]])
+
+
+def solve_ik_3d(x: float, y: float, z: float,
+                floor_clearance: float = IK_VISUAL_FLOOR_CLEARANCE):
     """Cinemática Inversa 3D analítica para posicionar o centro da garra em (x, y, z).
 
     Retorna (j1_deg, j2_deg, j3_deg) dentro dos limites operacionais seguros e sem colisão com o solo,
     ou None se o ponto estiver fora do alcance seguro.
     """
-    z_safe = max(float(z), Z_FLOOR + 0.0135)
+    z_safe = max(float(z), Z_FLOOR + floor_clearance)
     dx = x - P_J1[0]
     dy = y - P_J1[1]
     r_xy = math.hypot(dx, dy)
@@ -179,10 +221,11 @@ class ESP32SerialBridge:
         self.sock = None
         self.last_send_time = 0.0
         self.last_auto_probe = 0.0
-        self.auto_wokwi = True
+        self.last_sent_cmd = ""
+        self.auto_wokwi = not bool(port)
         self.rx_buffer = ""
         self.last_rx_line = ""
-        self.status_msg = "Aguardando Wokwi (localhost:4000)..."
+        self.status_msg = "Aguardando Wokwi (localhost:4000)..." if not port else f"Conectando em {port}..."
         if port:
             self.connect(port)
         else:
@@ -229,10 +272,29 @@ class ESP32SerialBridge:
             self.status_msg = "pyserial não instalado"
             return False
         try:
-            self.ser = serial.Serial(target, baudrate=self.baud, timeout=0.0, write_timeout=0.02)
+            ser = serial.Serial()
+            ser.port = target
+            ser.baudrate = self.baud
+            ser.timeout = 0.0
+            ser.write_timeout = 0.05
+            ser.dtr = False
+            ser.rts = False
+            ser.open()
+            ser.dtr = False
+            ser.rts = False
+            ser.reset_input_buffer()
+            ser.reset_output_buffer()
+            self.ser = ser
             self.port = target
+            self.auto_wokwi = False
+            self.last_sent_cmd = ""
             self.status_msg = f"Conectado: {target}"
             print(f"[ESP32 Serial] Conectado em {target} ({self.baud} baud)", flush=True)
+            # Limpa qualquer lixo inicial no buffer UART do ESP32 e sincroniza direção física
+            time.sleep(0.12)
+            ser.reset_input_buffer()
+            dir_cmd = "\nDIR:" + ",".join("1" if d >= 0 else "-1" for d in PHYSICAL_SERVO_DIRS)
+            self.send_command(dir_cmd)
             return True
         except Exception as e:
             self.ser = None
@@ -285,6 +347,9 @@ class ESP32SerialBridge:
                 if line_s:
                     self.last_rx_line = line_s
                     print(f"[ESP32 -> PC] {line_s}", flush=True)
+                    if self.ser is not None and "BRACO ROBOTICO" in line_s:
+                        dir_cmd = "DIR:" + ",".join("1" if d >= 0 else "-1" for d in PHYSICAL_SERVO_DIRS)
+                        self.send_command(dir_cmd)
         except Exception:
             self.disconnect()
 
@@ -302,21 +367,30 @@ class ESP32SerialBridge:
             elif self.ser is not None:
                 self.ser.write(payload)
         except Exception as e:
+            if serial is not None and isinstance(e, serial.SerialTimeoutException):
+                try:
+                    self.ser.reset_output_buffer()
+                except Exception:
+                    pass
+                return
             self.status_msg = f"Erro envio: {e}"
             self.disconnect()
 
     def stream_joints_deg(self, degs):
-        """Envia S:j1,j2,j3,j4 em até 30 Hz (a cada 33 ms) para o ESP32 / Wokwi."""
+        """Envia S:j1,j2,j3,j4 em até 50 Hz (a cada 20 ms) quando há mudança, sem congestionar a UART."""
         if not self.is_connected:
             self.try_auto_connect_wokwi()
             if not self.is_connected:
                 return
         self.poll_incoming()
         now = time.time()
-        if (now - self.last_send_time) < 0.033:
+        cmd = f"S:{degs[0]:.1f},{degs[1]:.1f},{degs[2]:.1f},{degs[3]:.1f}\n"
+        changed = (cmd != self.last_sent_cmd)
+        min_interval = 0.020 if changed else 0.500
+        if (now - self.last_send_time) < min_interval:
             return
         self.last_send_time = now
-        cmd = f"S:{degs[0]:.1f},{degs[1]:.1f},{degs[2]:.1f},{degs[3]:.1f}\n"
+        self.last_sent_cmd = cmd
         self.send_command(cmd)
 
 
@@ -351,12 +425,12 @@ class PickAndDropLoopController:
     def _ensure_ball_reachable(self):
         bx, by, bz = self.data.xpos[self.ball_id]
         sol_h = solve_ik_3d(bx, by, 0.072)
-        sol_g = solve_ik_3d(bx, by, 0.0442)
+        sol_g = solve_ik_3d(bx, by, 0.0405)
         if sol_h is None or sol_g is None or bz < Z_FLOOR - 0.01:
             reset_ball(self.model, self.data, BALL_SPAWN_POS)
             bx, by, bz = self.data.xpos[self.ball_id]
             sol_h = solve_ik_3d(bx, by, 0.072)
-            sol_g = solve_ik_3d(bx, by, 0.0442)
+            sol_g = solve_ik_3d(bx, by, 0.0405)
         self.sol_hover = sol_h
         self.sol_grasp = sol_g
 
@@ -430,6 +504,553 @@ class PickAndDropLoopController:
         return cmd_deg
 
 
+class ManeuverController:
+    """Manobra cíclica segura dentro dos limites reais medidos de cada junta."""
+
+    WAYPOINTS = [
+        (-75.0, -30.0,  22.0,  4.0),
+        (-45.0, -55.0,  26.0, 32.0),
+        (  0.0, -45.0,  20.0,  4.0),
+        ( 45.0, -55.0,  26.0, 32.0),
+        ( 75.0, -30.0,  22.0,  4.0),
+        ( 45.0,  20.0,  -8.0, 32.0),
+        (  0.0,  30.0, -14.0,  4.0),
+        (-45.0,  20.0,  -8.0, 32.0),
+        (  0.0,   0.0,   0.0,  0.0),
+    ]
+
+    def __init__(self):
+        self.index = 0
+        self.phase_time = 0.0
+        self.phase_duration = 1.8
+        self.start_deg = np.zeros(4)
+        self.target_deg = np.zeros(4)
+
+    def start(self, current_deg):
+        self.index = 0
+        self.phase_time = 0.0
+        self.start_deg = np.array(current_deg, dtype=float)
+        self.target_deg = self._waypoint(self.index)
+
+    def _waypoint(self, index):
+        return np.array(clamp_safe_workspace(*self.WAYPOINTS[index]), dtype=float)
+
+    def step(self, dt, current_deg):
+        if self.phase_time == 0.0 and np.allclose(self.target_deg, 0.0):
+            self.start(current_deg)
+        self.phase_time += dt
+        u = min(1.0, self.phase_time / self.phase_duration)
+        alpha = 0.5 * (1.0 - math.cos(math.pi * u))
+        result = self.start_deg + alpha * (self.target_deg - self.start_deg)
+        if u >= 1.0:
+            self.index = (self.index + 1) % len(self.WAYPOINTS)
+            self.start_deg = self.target_deg.copy()
+            self.target_deg = self._waypoint(self.index)
+            self.phase_time = 0.0
+        return result
+
+
+class ABBRoutineManager:
+    """Sistema Teach & Play estilo ABB: grava movimentos manuais, gera mapa HOME->Início->Rotina->HOME e executa."""
+
+    def __init__(self, filepath: str = ROUTINE_FILE):
+        self.filepath = filepath
+        self.recording = False
+        self.playing = False
+        self.loop_enabled = False
+
+        self.raw_waypoints = []
+        self.home_to_start = []
+        self.waypoints = []
+        self.end_to_home = []
+
+        self.exec_queue = []
+        self.exec_idx = 0
+        self.seg_time = 0.0
+        self.seg_duration = 0.4
+        self.seg_start_deg = HOME_POSE_DEG.copy()
+        self.in_dwell = False
+        self.dwell_time = 0.0
+        self.cycle_count = 0
+        self.current_stage = "PRONTO"
+        self.status_text = "Sem rotina"
+
+        self._last_captured = HOME_POSE_DEG.copy()
+        self._prev_sample = HOME_POSE_DEG.copy()
+        self._still_time = 0.0
+        self._waiting_first_move = False
+        self.load()
+
+    @property
+    def has_routine(self) -> bool:
+        return len(self.waypoints) > 0
+
+    @staticmethod
+    def _safe_clearance_pose(pose):
+        """Gera uma pose intermediária elevada quando a pose alvo fica baixa ou distante em J1."""
+        j1, j2, j3, j4 = [float(v) for v in pose]
+        gz = fk_grip_xyz(j1, j2, j3)[2]
+        if gz >= (Z_FLOOR + 0.055) and not (abs(j1) > 15.0 and j2 < -28.0):
+            return None
+        j2_app = max(j2, -32.0)
+        j3_app = max(j3, 16.0)
+        while j3_app < J3_MAX_DEG and fk_grip_xyz(j1, j2_app, j3_app)[2] < (Z_FLOOR + 0.065):
+            j3_app = min(J3_MAX_DEG, j3_app + 1.0)
+        while j2_app < J2_MAX_DEG and fk_grip_xyz(j1, j2_app, j3_app)[2] < (Z_FLOOR + 0.065):
+            j2_app = min(J2_MAX_DEG, j2_app + 1.0)
+        c = clamp_safe_workspace(j1, j2_app, j3_app, j4)
+        return [round(v, 2) for v in c]
+
+    def start_recording(self, current_deg):
+        cur = np.array(clamp_safe_workspace(*current_deg), dtype=float)
+        self.playing = False
+        self.recording = True
+        self.raw_waypoints = []
+        self._last_captured = cur.copy()
+        self._prev_sample = cur.copy()
+        self._still_time = 0.0
+        if np.max(np.abs(cur - HOME_POSE_DEG)) >= 1.5:
+            self._waiting_first_move = False
+            self.raw_waypoints.append({
+                "deg": [round(float(v), 2) for v in cur],
+                "dwell": 0.0,
+            })
+        else:
+            self._waiting_first_move = True
+        self.status_text = f"GRAVANDO ({len(self.raw_waypoints)} pts)"
+        print("[Rotina ABB] Gravacao iniciada! Mova os eixos manualmente e clique em PARAR ao finalizar.", flush=True)
+
+    def record_tick(self, current_deg, dt: float):
+        if not self.recording:
+            return
+        cur = np.array(current_deg, dtype=float)
+        if self._waiting_first_move:
+            if np.max(np.abs(cur - HOME_POSE_DEG)) >= 1.5:
+                self._waiting_first_move = False
+                self._last_captured = cur.copy()
+                self.raw_waypoints.append({
+                    "deg": [round(float(v), 2) for v in cur],
+                    "dwell": 0.0,
+                })
+                self._still_time = 0.0
+            self._prev_sample = cur.copy()
+            return
+
+        delta_last = float(np.max(np.abs(cur - self._last_captured)))
+        speed_est = float(np.max(np.abs(cur - self._prev_sample))) / max(dt, 1e-4)
+
+        if delta_last >= 4.0:
+            self.raw_waypoints.append({
+                "deg": [round(float(v), 2) for v in cur],
+                "dwell": 0.0,
+            })
+            self._last_captured = cur.copy()
+            self._still_time = 0.0
+        elif speed_est < 1.0:
+            self._still_time += dt
+            if self._still_time >= 0.25:
+                if delta_last >= 0.8:
+                    self.raw_waypoints.append({
+                        "deg": [round(float(v), 2) for v in cur],
+                        "dwell": 0.25,
+                    })
+                    self._last_captured = cur.copy()
+                    self._still_time = 0.0
+                elif self.raw_waypoints:
+                    self.raw_waypoints[-1]["dwell"] = round(
+                        min(1.5, float(self.raw_waypoints[-1]["dwell"]) + dt), 2
+                    )
+        else:
+            self._still_time = 0.0
+
+        self._prev_sample = cur.copy()
+        self.status_text = f"GRAVANDO ({len(self.raw_waypoints)} pts)"
+
+    def stop_recording(self, current_deg) -> bool:
+        if not self.recording:
+            return False
+        self.recording = False
+        cur = np.array(clamp_safe_workspace(*current_deg), dtype=float)
+        if not self._waiting_first_move and np.max(np.abs(cur - self._last_captured)) >= 0.6:
+            self.raw_waypoints.append({
+                "deg": [round(float(v), 2) for v in cur],
+                "dwell": 0.15,
+            })
+
+        # Remove eventuais pontos iniciais ainda parados na HOME
+        while len(self.raw_waypoints) > 1 and max(abs(v) for v in self.raw_waypoints[0]["deg"]) < 1.5:
+            self.raw_waypoints.pop(0)
+
+        if len(self.raw_waypoints) == 0:
+            self.load()
+            self.status_text = "Nenhum movimento gravado"
+            print("[Rotina ABB] Nenhum movimento significativo foi gravado.", flush=True)
+            return False
+
+        self.build_transition_map()
+        self.save()
+        self.print_map()
+        self.status_text = f"Rotina salva ({len(self.waypoints)} pts)"
+        return True
+
+    def build_transition_map(self):
+        """Constrói o mapa completo: HOME -> Início da Rotina -> Corpo -> Fim -> HOME."""
+        self.waypoints = []
+        for idx, wp in enumerate(self.raw_waypoints):
+            c = clamp_safe_workspace(*wp["deg"])
+            self.waypoints.append({
+                "stage": "ROTINA",
+                "label": f"Ponto {idx + 1}",
+                "deg": [round(float(v), 2) for v in c],
+                "dwell": float(wp.get("dwell", 0.0)),
+            })
+
+        start_deg = self.waypoints[0]["deg"]
+        end_deg = self.waypoints[-1]["deg"]
+
+        self.home_to_start = []
+        app_pose = self._safe_clearance_pose(start_deg)
+        if app_pose is not None:
+            self.home_to_start.append({
+                "stage": "HOME->INICIO",
+                "label": "Aproximacao segura",
+                "deg": app_pose,
+                "dwell": 0.08,
+            })
+        self.home_to_start.append({
+            "stage": "HOME->INICIO",
+            "label": "Inicio da rotina",
+            "deg": start_deg,
+            "dwell": 0.10,
+        })
+
+        self.end_to_home = []
+        ret_pose = self._safe_clearance_pose(end_deg)
+        if ret_pose is not None:
+            self.end_to_home.append({
+                "stage": "FIM->HOME",
+                "label": "Recuo seguro",
+                "deg": ret_pose,
+                "dwell": 0.08,
+            })
+        self.end_to_home.append({
+            "stage": "FIM->HOME",
+            "label": "Retorno a HOME",
+            "deg": [0.0, 0.0, 0.0, 0.0],
+            "dwell": 0.15,
+        })
+
+    def save(self):
+        data = {
+            "version": 1,
+            "home": [0.0, 0.0, 0.0, 0.0],
+            "home_to_start": self.home_to_start,
+            "waypoints": self.waypoints,
+            "end_to_home": self.end_to_home,
+        }
+        try:
+            with open(self.filepath, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            print(f"[Rotina ABB] Aviso ao salvar {self.filepath}: {e}", flush=True)
+
+    def load(self) -> bool:
+        if not os.path.exists(self.filepath):
+            return False
+        try:
+            with open(self.filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            wps = data.get("waypoints", [])
+            if not wps:
+                return False
+            self.raw_waypoints = [{"deg": w["deg"], "dwell": w.get("dwell", 0.0)} for w in wps]
+            self.build_transition_map()
+            self.status_text = f"Rotina pronta ({len(self.waypoints)} pts)"
+            return True
+        except Exception:
+            return False
+
+    def print_map(self):
+        print("\n" + "=" * 68, flush=True)
+        print("MAPA DA ROTINA ABB GRAVADA (HOME -> ROTINA -> HOME)", flush=True)
+        print("=" * 68, flush=True)
+        print("  [1] SAIDA DE HOME [0.0, 0.0, 0.0, 0.0] -> INICIO:")
+        for st in self.home_to_start:
+            print(f"      -> {st['label']}: {st['deg']}")
+        print(f"  [2] ROTINA PRINCIPAL ({len(self.waypoints)} pontos):")
+        print(f"      Inicio: {self.waypoints[0]['deg']}  ...  Fim: {self.waypoints[-1]['deg']}")
+        print("  [3] ULTIMA ACAO -> RETORNO A HOME:")
+        for st in self.end_to_home:
+            print(f"      -> {st['label']}: {st['deg']}")
+        print("=" * 68 + "\n", flush=True)
+
+    def _build_exec_queue(self, current_deg):
+        q = []
+        cur = np.array(current_deg, dtype=float)
+        if np.max(np.abs(cur - HOME_POSE_DEG)) > 1.5:
+            ret = self._safe_clearance_pose(cur)
+            if ret is not None:
+                q.append({"stage": "INDO->HOME", "label": "Recuo seguro", "deg": ret, "dwell": 0.05})
+            q.append({"stage": "INDO->HOME", "label": "Ir para HOME", "deg": [0.0, 0.0, 0.0, 0.0], "dwell": 0.15})
+        q.extend(self.home_to_start)
+        if len(self.waypoints) > 1:
+            q.extend(self.waypoints[1:])
+        q.extend(self.end_to_home)
+        return q
+
+    def _prepare_segment(self, idx: int, start_deg: np.ndarray, speed_deg_s: float):
+        self.exec_idx = idx
+        self.seg_time = 0.0
+        self.in_dwell = False
+        self.dwell_time = 0.0
+        self.seg_start_deg = np.array(start_deg, dtype=float)
+        target = np.array(self.exec_queue[idx]["deg"], dtype=float)
+        dist = float(np.max(np.abs(target - self.seg_start_deg)))
+        spd = max(20.0, float(speed_deg_s))
+        self.seg_duration = max(0.06, dist / spd)
+        self.current_stage = self.exec_queue[idx]["stage"]
+
+    def start_playback(self, current_deg, speed_deg_s: float) -> bool:
+        if not self.has_routine:
+            self.status_text = "Sem rotina gravada"
+            print("[Rotina ABB] Nenhuma rotina gravada ainda. Clique em GRAVAR primeiro!", flush=True)
+            return False
+        self.recording = False
+        self.playing = True
+        self.cycle_count += 1
+        self.exec_queue = self._build_exec_queue(current_deg)
+        self._prepare_segment(0, np.array(current_deg, dtype=float), speed_deg_s)
+        self.status_text = f"PLAY #{self.cycle_count} · {self.current_stage}"
+        return True
+
+    def stop_playback(self):
+        self.playing = False
+        self.current_stage = "PRONTO"
+        self.status_text = f"Rotina pronta ({len(self.waypoints)} pts)" if self.has_routine else "Sem rotina"
+
+    def step_playback(self, dt: float, speed_deg_s: float):
+        """Avança um passo da execução; retorna (deg_array, finished_cycle_bool)."""
+        if not self.playing or not self.exec_queue:
+            return HOME_POSE_DEG.copy(), True
+
+        seg = self.exec_queue[self.exec_idx]
+        target = np.array(seg["deg"], dtype=float)
+
+        if self.in_dwell:
+            self.dwell_time += dt
+            if self.dwell_time < float(seg.get("dwell", 0.0)):
+                return target, False
+            next_idx = self.exec_idx + 1
+            if next_idx < len(self.exec_queue):
+                self._prepare_segment(next_idx, target, speed_deg_s)
+                self.status_text = f"PLAY #{self.cycle_count} · {self.current_stage}"
+                return target, False
+            if self.loop_enabled:
+                self.cycle_count += 1
+                self.exec_queue = self._build_exec_queue(target)
+                self._prepare_segment(0, target, speed_deg_s)
+                self.status_text = f"PLAY #{self.cycle_count} · {self.current_stage}"
+                return target, False
+            self.playing = False
+            self.current_stage = "HOME"
+            self.status_text = "Rotina concluida (HOME)"
+            return HOME_POSE_DEG.copy(), True
+
+        self.seg_time += dt
+        u = min(1.0, self.seg_time / max(1e-4, self.seg_duration))
+        alpha = 0.5 * (1.0 - math.cos(math.pi * u))
+        pose = self.seg_start_deg + alpha * (target - self.seg_start_deg)
+        if u >= 1.0:
+            if float(seg.get("dwell", 0.0)) > 0.01:
+                self.in_dwell = True
+                self.dwell_time = 0.0
+                return target, False
+            next_idx = self.exec_idx + 1
+            if next_idx < len(self.exec_queue):
+                self._prepare_segment(next_idx, target, speed_deg_s)
+                self.status_text = f"PLAY #{self.cycle_count} · {self.current_stage}"
+                return target, False
+            if self.loop_enabled:
+                self.cycle_count += 1
+                self.exec_queue = self._build_exec_queue(target)
+                self._prepare_segment(0, target, speed_deg_s)
+                self.status_text = f"PLAY #{self.cycle_count} · {self.current_stage}"
+                return target, False
+            self.playing = False
+            self.current_stage = "HOME"
+            self.status_text = "Rotina concluida (HOME)"
+            return HOME_POSE_DEG.copy(), True
+        return pose, False
+
+
+class CalibrationLogger:
+    """Registra logs nomeados (ex: J3_MAX, J3_MIN, TOQUE_CHAO) e telemetria CSV para calibrar gêmeo vs robô real."""
+
+    PRESET_TAGS = [
+        ("J1_MIN", "Minimo J1 Base"),
+        ("J1_ZERO", "Centro J1 Base"),
+        ("J1_MAX", "Maximo J1 Base"),
+        ("J2_MIN", "Minimo J2 Ombro"),
+        ("J2_ZERO", "Vertical J2 Ombro"),
+        ("J2_MAX", "Maximo J2 Ombro"),
+        ("J3_MIN", "Minimo J3 Cotovelo"),
+        ("J3_ZERO", "Horizontal J3"),
+        ("J3_MAX", "Maximo J3 Cotovelo"),
+        ("J4_MIN", "Garra Fechada Real"),
+        ("J4_MAX", "Garra Aberta Real"),
+        ("TOQUE_CHAO", "Tocou Chao Real"),
+        ("ALTURA_BOLINHA", "Altura Bolinha Real"),
+    ]
+
+    def __init__(self, log_dir: str = CALIBRATION_DIR):
+        self.log_dir = log_dir
+        self.session_id = ""
+        self.session_start = 0.0
+        self.json_path = ""
+        self.csv_path = ""
+        self.summary_path = os.path.join(self.log_dir, "ultimo_resumo_calibracao.json")
+        self.snapshots = []
+        self.summary_by_tag = {}
+        self.telemetry_active = False
+        self.last_telem_time = 0.0
+        self.last_telem_cmd = None
+
+    def ensure_session(self):
+        if self.session_id:
+            return
+        os.makedirs(self.log_dir, exist_ok=True)
+        self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.session_start = time.time()
+        self.json_path = os.path.join(self.log_dir, f"calibracao_{self.session_id}.json")
+        self.csv_path = os.path.join(self.log_dir, f"telemetria_{self.session_id}.csv")
+        with open(self.csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "elapsed_s", "timestamp", "mode", "tag",
+                "j1_vis", "j2_vis", "j3_vis", "j4_vis",
+                "j1_hw", "j2_hw", "j3_hw", "j4_hw",
+                "u1_us", "u2_us", "u3_us", "u4_us",
+                "tick1", "tick2", "tick3", "tick4",
+                "fk_x_mm", "fk_y_mm", "fk_z_mm", "clearance_mm", "note",
+            ])
+
+    @staticmethod
+    def _current_mode(state) -> str:
+        if state.auto_loop:
+            return "AUTO_LOOP"
+        if state.maneuver_mode:
+            return "MANOBRA"
+        if state.routine.playing:
+            return f"ROTINA:{state.routine.current_stage}"
+        if state.calibration_unclamped:
+            return "MANUAL_ENSAIO"
+        return "MANUAL"
+
+    def _build_measurement(self, state):
+        vis = [round(float(v), 2) for v in state.smoothed_deg]
+        hw_arr = state.hardware_safe_angles()
+        hw = [round(float(v), 2) for v in hw_arr]
+        pulses, ticks = [], []
+        for i in range(4):
+            pus, tk = deg_to_pca9685(hw_arr[i] * PHYSICAL_SERVO_DIRS[i], state.pwm_freq_hz)
+            pulses.append(round(float(pus), 1))
+            ticks.append(int(tk))
+        fk_vis = fk_grip_xyz(*vis[:3])
+        fk_hw = fk_grip_xyz(*hw[:3])
+        return {
+            "mode": self._current_mode(state),
+            "visual_deg": vis,
+            "hardware_deg": hw,
+            "physical_pulse_us": pulses,
+            "physical_tick_12b": ticks,
+            "fk_visual_xyz_mm": [round(float(v) * 1000.0, 2) for v in fk_vis],
+            "fk_hardware_xyz_mm": [round(float(v) * 1000.0, 2) for v in fk_hw],
+            "floor_clearance_visual_mm": round(float(fk_vis[2] - Z_FLOOR) * 1000.0, 2),
+            "floor_clearance_hardware_mm": round(float(fk_hw[2] - Z_FLOOR) * 1000.0, 2),
+        }
+
+    def _append_csv_row(self, meas: dict, tag: str = "", note: str = ""):
+        self.ensure_session()
+        elapsed = round(time.time() - self.session_start, 3)
+        ts = datetime.now().isoformat(timespec="milliseconds")
+        vis = meas["visual_deg"]
+        hw = meas["hardware_deg"]
+        pus = meas["physical_pulse_us"]
+        tks = meas["physical_tick_12b"]
+        xyz = meas["fk_hardware_xyz_mm"]
+        clr = meas["floor_clearance_hardware_mm"]
+        with open(self.csv_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                elapsed, ts, meas["mode"], tag,
+                *vis, *hw, *pus, *tks,
+                xyz[0], xyz[1], xyz[2], clr, note,
+            ])
+
+    def capture_snapshot(self, tag: str, state, note: str = "") -> dict:
+        self.ensure_session()
+        clean_tag = tag.strip().upper().replace(" ", "_") or "MARCADOR"
+        meas = self._build_measurement(state)
+        entry = {
+            "id": len(self.snapshots) + 1,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "elapsed_s": round(time.time() - self.session_start, 2),
+            "tag": clean_tag,
+            "note": note.strip(),
+            **meas,
+        }
+        self.snapshots.append(entry)
+        self.summary_by_tag[clean_tag] = entry
+        self._append_csv_row(meas, tag=clean_tag, note=note.strip())
+        self._save_json(state)
+        print(
+            f"[Calibracao LOG] #{entry['id']} {clean_tag} | "
+            f"Vis={meas['visual_deg']} | Hw={meas['hardware_deg']} | "
+            f"us={meas['physical_pulse_us']} | Folga={meas['floor_clearance_hardware_mm']:.1f}mm"
+            + (f" | Nota: {note.strip()}" if note.strip() else ""),
+            flush=True,
+        )
+        return entry
+
+    def log_telemetry_tick(self, state):
+        if not self.telemetry_active:
+            return
+        now = time.time()
+        if (now - self.last_telem_time) < 0.10:
+            return
+        self.last_telem_time = now
+        meas = self._build_measurement(state)
+        sig = tuple(meas["hardware_deg"])
+        if sig == self.last_telem_cmd:
+            return
+        self.last_telem_cmd = sig
+        self._append_csv_row(meas, tag="STREAM", note="")
+
+    def _save_json(self, state):
+        payload = {
+            "session_id": self.session_id,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "files": {
+                "session_json": self.json_path,
+                "telemetry_csv": self.csv_path,
+            },
+            "hardware_config": {
+                "physical_servo_dirs": PHYSICAL_SERVO_DIRS,
+                "pwm_freq_hz": state.pwm_freq_hz,
+                "joint_min_deg": list(JOINT_MIN_DEGS),
+                "joint_max_deg": list(JOINT_MAX_DEGS),
+                "z_floor_mm": round(Z_FLOOR * 1000.0, 3),
+                "visual_floor_clearance_mm": round(IK_VISUAL_FLOOR_CLEARANCE * 1000.0, 2),
+                "hardware_floor_clearance_mm": round(HARDWARE_FLOOR_CLEARANCE * 1000.0, 2),
+            },
+            "summary_by_tag": self.summary_by_tag,
+            "snapshots": self.snapshots,
+        }
+        for path in (self.json_path, self.summary_path):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+
+
 class SimuladorState:
     """Estado compartilhado entre o loop físico MuJoCo, ponte Serial ESP32 e painel GUI."""
 
@@ -438,7 +1059,8 @@ class SimuladorState:
         self.data = data
         self.ball_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "bolinha")
         self.auto_loop = start_desafio
-        self.max_deg_per_sec = 42.0
+        self.maneuver_mode = False
+        self.max_deg_per_sec = 95.0
         self.pwm_freq_hz = PCA9685_FREQ_HZ
         # Começa na Pose Zero exata do view_mockup.py: [0°, 0°, 0°, 0°] (todos os servos em 1500 us / tick 307)
         self.manual_target_deg = np.array([0.0, 0.0, 0.0, 0.0], dtype=float)
@@ -446,6 +1068,12 @@ class SimuladorState:
         self.last_written_ctrl = np.radians(self.smoothed_deg)
         self.data.ctrl[:4] = self.last_written_ctrl.copy()
         self.loop_ctrl = PickAndDropLoopController(model, data)
+        self.maneuver_ctrl = ManeuverController()
+        self.routine = ABBRoutineManager()
+        self.cal_logger = CalibrationLogger()
+        self.calibration_unclamped = False
+        self.open_cal_requested = False
+        self.grip_site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "grip_center")
         self.esp32 = ESP32SerialBridge(port=serial_port)
         if start_desafio:
             self.loop_ctrl.start()
@@ -453,16 +1081,88 @@ class SimuladorState:
         self.gui_dirty = True
 
     def set_mode(self, auto_loop: bool):
-        if self.auto_loop == auto_loop:
+        if self.auto_loop == auto_loop and not (not auto_loop and (self.maneuver_mode or self.routine.playing)):
             return
         self.auto_loop = auto_loop
         if auto_loop:
+            self.maneuver_mode = False
+            self.routine.stop_playback()
+            if self.routine.recording:
+                self.routine.stop_recording(self.smoothed_deg)
             self.loop_ctrl.start()
         else:
+            self.maneuver_mode = False
+            self.routine.stop_playback()
             cur_deg = np.degrees(self.data.ctrl[:4].copy())
             self.manual_target_deg[:] = cur_deg
             self.smoothed_deg[:] = cur_deg
             self.gui_dirty = True
+
+    def toggle_maneuver(self):
+        self.auto_loop = False
+        self.routine.stop_playback()
+        if self.routine.recording:
+            self.routine.stop_recording(self.smoothed_deg)
+        self.maneuver_mode = not self.maneuver_mode
+        if self.maneuver_mode:
+            self.maneuver_ctrl.start(self.smoothed_deg)
+        else:
+            cur_deg = np.degrees(self.data.ctrl[:4].copy())
+            self.manual_target_deg[:] = cur_deg
+            self.smoothed_deg[:] = cur_deg
+        self.gui_dirty = True
+
+    def toggle_record_routine(self):
+        self.auto_loop = False
+        self.maneuver_mode = False
+        self.routine.stop_playback()
+        if self.routine.recording:
+            self.routine.stop_recording(self.smoothed_deg)
+        else:
+            self.routine.start_recording(self.smoothed_deg)
+        self.gui_dirty = True
+
+    def toggle_play_routine(self):
+        self.auto_loop = False
+        self.maneuver_mode = False
+        if self.routine.recording:
+            self.routine.stop_recording(self.smoothed_deg)
+        if self.routine.playing:
+            self.routine.stop_playback()
+            cur_deg = np.degrees(self.data.ctrl[:4].copy())
+            self.manual_target_deg[:] = cur_deg
+            self.smoothed_deg[:] = cur_deg
+        else:
+            self.routine.start_playback(self.smoothed_deg, self.max_deg_per_sec)
+        self.gui_dirty = True
+
+    def toggle_routine_loop(self):
+        self.routine.loop_enabled = not self.routine.loop_enabled
+        self.gui_dirty = True
+
+    def hardware_safe_angles(self):
+        """Garante ao robô físico pelo menos 8 mm de folga acima do piso (exceto no modo ensaio)."""
+        degs = self.smoothed_deg
+        if self.calibration_unclamped and not (self.auto_loop or self.maneuver_mode or self.routine.playing):
+            return degs
+        j1, j2, j3, j4 = float(degs[0]), float(degs[1]), float(degs[2]), float(degs[3])
+        gx, gy, gz = fk_grip_xyz(j1, j2, j3)
+        z_min = Z_FLOOR + HARDWARE_FLOOR_CLEARANCE
+        if gz >= z_min:
+            return degs
+
+        safe = solve_ik_3d(gx, gy, z_min, floor_clearance=HARDWARE_FLOOR_CLEARANCE)
+        if safe is not None and abs(safe[0] - j1) < 15.0:
+            return np.array([j1, safe[1], safe[2], j4], dtype=float)
+
+        # Fallback contínuo caso o ponto esteja fora da zona da IK analítica
+        j3_safe = j3
+        while j3_safe < J3_MAX_DEG and fk_grip_xyz(j1, j2, j3_safe)[2] < z_min:
+            j3_safe = min(J3_MAX_DEG, j3_safe + 0.5)
+        j2_safe = j2
+        while j2_safe < J2_MAX_DEG and fk_grip_xyz(j1, j2_safe, j3_safe)[2] < z_min:
+            j2_safe = min(J2_MAX_DEG, j2_safe + 0.5)
+        return np.array([j1, j2_safe, j3_safe, j4], dtype=float)
 
     def move_to_ball_ik(self):
         """Posiciona os alvos manuais logo acima da bolinha usando Cinemática Inversa."""
@@ -478,10 +1178,14 @@ class SimuladorState:
             self.gui_dirty = True
 
     def reset_zero_mockup(self):
-        """Coloca todas as 4 juntas exatamente em 0.0° (1500 us / tick 307) = Pose do view_mockup.py."""
+        """Move o gêmeo e os servos para a posição HOME (0.0° = pose view_mockup.py)."""
         self.set_mode(False)
         self.manual_target_deg[:] = [0.0, 0.0, 0.0, 0.0]
-        self.esp32.send_command("ZERO")
+        if np.max(np.abs(self.smoothed_deg)) <= 4.0:
+            self.smoothed_deg[:] = [0.0, 0.0, 0.0, 0.0]
+            self.last_written_ctrl = np.zeros(4)
+            self.data.ctrl[:4] = self.last_written_ctrl
+            self.esp32.send_command("ZERO")
         self.gui_dirty = True
 
     def step_controller(self, dt: float):
@@ -492,6 +1196,24 @@ class SimuladorState:
             self.last_written_ctrl = np.radians(cmd_deg)
             self.data.ctrl[:4] = self.last_written_ctrl
             self.gui_dirty = True
+        elif self.maneuver_mode:
+            cmd_deg = self.maneuver_ctrl.step(dt, self.smoothed_deg)
+            cmd_deg = np.array(clamp_safe_workspace(*cmd_deg), dtype=float)
+            self.manual_target_deg[:] = cmd_deg
+            self.smoothed_deg[:] = cmd_deg
+            self.last_written_ctrl = np.radians(cmd_deg)
+            self.data.ctrl[:4] = self.last_written_ctrl
+            self.gui_dirty = True
+        elif self.routine.playing:
+            pose, finished = self.routine.step_playback(dt, self.max_deg_per_sec)
+            cmd_deg = np.array(clamp_safe_workspace(*pose), dtype=float)
+            self.manual_target_deg[:] = cmd_deg
+            self.smoothed_deg[:] = cmd_deg
+            self.last_written_ctrl = np.radians(cmd_deg)
+            self.data.ctrl[:4] = self.last_written_ctrl
+            if finished:
+                self.esp32.send_command("ZERO")
+            self.gui_dirty = True
         else:
             diff_viewer = np.abs(self.data.ctrl[:4] - self.last_written_ctrl)
             if np.any(diff_viewer > 1e-4):
@@ -501,7 +1223,10 @@ class SimuladorState:
                         self.manual_target_deg[i] = viewer_deg[i]
                 self.gui_dirty = True
 
-            clamped_target = np.array(clamp_safe_workspace(*self.manual_target_deg), dtype=float)
+            enforce = not self.calibration_unclamped
+            clamped_target = np.array(
+                clamp_safe_workspace(*self.manual_target_deg, enforce_floor=enforce), dtype=float
+            )
             if np.any(np.abs(clamped_target - self.manual_target_deg) > 1e-3):
                 self.gui_dirty = True
             self.manual_target_deg[:] = clamped_target
@@ -514,13 +1239,12 @@ class SimuladorState:
                 else:
                     self.smoothed_deg[i] += math.copysign(max_step, err)
 
-            # Garante também na trajetória suavizada a proteção acoplada J3 >= j3_min_safe_for_j2(J2)
-            self.smoothed_deg[:] = clamp_safe_workspace(*self.smoothed_deg)
+            # Proteção visual anti-solo + limites articulares reais no gêmeo digital
+            self.smoothed_deg[:] = clamp_safe_workspace(*self.smoothed_deg, enforce_floor=enforce)
             self.last_written_ctrl = np.radians(self.smoothed_deg)
             self.data.ctrl[:4] = self.last_written_ctrl
-
-        # Envia os ângulos atuais (em graus, já limitados contra colisão) para o ESP32 via Serial/Wokwi
-        self.esp32.stream_joints_deg(self.smoothed_deg)
+            if self.routine.recording:
+                self.routine.record_tick(self.smoothed_deg, dt)
 
 
 def create_tk_panel(state: SimuladorState):
@@ -644,7 +1368,7 @@ def create_tk_panel(state: SimuladorState):
         ("J2 SHOULDER (X)", J2_MIN_DEG, J2_MAX_DEG, "#38bdf8"),
         ("J3 ELBOW (X)", J3_MIN_DEG, J3_MAX_DEG, "#a855f7"),
         ("J4 GRIPPER", GARRA_MIN_DEG, GARRA_MAX_DEG, "#10b981"),
-        ("SPEED (DEG/S)", 10.0, 120.0, "#f59e0b"),
+        ("SPEED (DEG/S)", 20.0, 240.0, "#f59e0b"),
     ]
 
     SX0, SX1 = 290, 490
@@ -672,24 +1396,29 @@ def create_tk_panel(state: SimuladorState):
         ratio = max(0.0, min(1.0, (x_pixel - SX0) / float(SW)))
         val = lo + ratio * (hi - lo)
         if idx < 4:
-            if state.auto_loop:
+            if state.auto_loop or state.maneuver_mode or state.routine.playing:
                 state.set_mode(False)
             state.manual_target_deg[idx] = val
-            state.manual_target_deg[:] = clamp_safe_workspace(*state.manual_target_deg)
+            state.manual_target_deg[:] = clamp_safe_workspace(
+                *state.manual_target_deg, enforce_floor=not state.calibration_unclamped
+            )
             state.gui_dirty = True
         else:
             state.max_deg_per_sec = round(val)
 
-    # Botões táticos inferiores da coluna central (ZERO | AUTO LOOP | IK TARGET)
+    # Botões táticos inferiores da coluna central (Linha 1: HOME | AUTO LOOP | MANOBRA; Linha 2: ABB Teach & Play)
     btn_defs = [
-        ("ZERO", 286, 294, 350, 322, state.reset_zero_mockup),
-        ("AUTO LOOP", 356, 294, 424, 322, lambda: state.set_mode(not state.auto_loop)),
-        ("IK TARGET", 430, 294, 494, 322, state.move_to_ball_ik),
+        ("HOME", 282, 276, 350, 299, state.reset_zero_mockup),
+        ("AUTO LOOP", 354, 276, 426, 299, lambda: state.set_mode(not state.auto_loop)),
+        ("MANOBRA", 430, 276, 498, 299, state.toggle_maneuver),
+        ("GRAVAR", 282, 304, 362, 327, state.toggle_record_routine),
+        ("PLAY", 366, 304, 444, 327, state.toggle_play_routine),
+        ("LOOP 1x", 448, 304, 498, 327, state.toggle_routine_loop),
     ]
     canvas_btns = []
     for btxt, bx0, by0, bx1, by1, bcmd in btn_defs:
         rid = cv.create_rectangle(bx0, by0, bx1, by1, fill="#1f242f", outline="#475569", width=1)
-        tid = cv.create_text((bx0 + bx1) // 2, (by0 + by1) // 2, text=btxt, font=("Segoe UI", 8, "bold"), fill="#e2e8f0")
+        tid = cv.create_text((bx0 + bx1) // 2, (by0 + by1) // 2, text=btxt, font=("Segoe UI", 7, "bold"), fill="#e2e8f0")
         canvas_btns.append((rid, tid, bx0, by0, bx1, by1, bcmd))
 
     # ==================== BARRA DE HARDWARE & GRÁFICO DE TELEMETRIA (PARTE INFERIOR) ====================
@@ -700,7 +1429,7 @@ def create_tk_panel(state: SimuladorState):
     )
     cv.create_text(28, 370, text="PORT:", anchor="w", font=("Consolas", 8, "bold"), fill="#94a3b8")
 
-    port_var = tk.StringVar(value="wokwi" if not state.esp32.port or "4000" in state.esp32.port else state.esp32.port)
+    port_var = tk.StringVar(value="COM4" if not state.esp32.port or "4000" in state.esp32.port else state.esp32.port)
     port_entry = tk.Entry(
         root, textvariable=port_var, width=8, font=("Consolas", 8, "bold"),
         bg="#0b0d10", fg="#38bdf8", insertbackground="white", relief="flat", bd=1
@@ -715,7 +1444,142 @@ def create_tk_panel(state: SimuladorState):
             state.esp32.auto_wokwi = True
             state.esp32.connect(port_var.get())
 
-    # Botões na barra inferior: [LINK] e [BALL RST]
+    cal_win = {"win": None, "live_lbl": None, "listbox": None, "path_lbl": None}
+
+    def refresh_cal_list():
+        lb = cal_win["listbox"]
+        if lb is None or cal_win["win"] is None:
+            return
+        try:
+            lb.delete(0, "end")
+            for entry in reversed(state.cal_logger.snapshots):
+                vis = entry["visual_deg"]
+                pus = entry["physical_pulse_us"]
+                clr = entry["floor_clearance_hardware_mm"]
+                note_part = f" | {entry['note']}" if entry["note"] else ""
+                line = (
+                    f"#{entry['id']:02d} [{entry['tag']}] "
+                    f"Vis({vis[0]:+.1f},{vis[1]:+.1f},{vis[2]:+.1f},{vis[3]:+.1f}) "
+                    f"PWM({pus[0]:.0f},{pus[1]:.0f},{pus[2]:.0f},{pus[3]:.0f}) "
+                    f"Alt:{clr:.1f}mm{note_part}"
+                )
+                lb.insert("end", line)
+            if cal_win["path_lbl"] is not None and state.cal_logger.json_path:
+                cal_win["path_lbl"].config(text=f"Arquivo: {state.cal_logger.summary_path}")
+        except Exception:
+            pass
+
+    def open_calibration_window():
+        if cal_win["win"] is not None:
+            try:
+                if cal_win["win"].winfo_exists():
+                    cal_win["win"].lift()
+                    cal_win["win"].focus_force()
+                    return
+            except Exception:
+                pass
+
+        win = tk.Toplevel(root)
+        win.title("CALIBRAÇÃO GÊMEO vs ROBÔ REAL // LOGS")
+        win.geometry("620x510")
+        win.configure(bg="#0f1217")
+        win.resizable(False, False)
+        cal_win["win"] = win
+
+        tk.Label(
+            win, text="REGISTRADOR DE LOGS DE CALIBRAÇÃO (GÊMEO DIGITAL ⇄ ROBÔ REAL)",
+            font=("Segoe UI", 10, "bold"), bg="#161a22", fg="#38bdf8", pady=8
+        ).pack(fill="x")
+
+        live_lbl = tk.Label(
+            win, text="Aguardando telemetria...", font=("Consolas", 9, "bold"),
+            bg="#090b0e", fg="#4ade80", pady=6
+        )
+        live_lbl.pack(fill="x", padx=10, pady=(8, 4))
+        cal_win["live_lbl"] = live_lbl
+
+        # Opções de ensaio e telemetria contínua
+        opt_frame = tk.Frame(win, bg="#0f1217")
+        opt_frame.pack(fill="x", padx=10, pady=2)
+
+        unclamp_var = tk.BooleanVar(value=state.calibration_unclamped)
+        telem_var = tk.BooleanVar(value=state.cal_logger.telemetry_active)
+
+        def on_toggle_unclamp():
+            state.calibration_unclamped = bool(unclamp_var.get())
+
+        def on_toggle_telem():
+            state.cal_logger.telemetry_active = bool(telem_var.get())
+            if state.cal_logger.telemetry_active:
+                state.cal_logger.ensure_session()
+
+        tk.Checkbutton(
+            opt_frame, text="Modo Ensaio (desativar trava chão)", variable=unclamp_var,
+            command=on_toggle_unclamp, bg="#0f1217", fg="#fbbf24", selectcolor="#1e293b",
+            activebackground="#0f1217", activeforeground="#fbbf24", font=("Segoe UI", 8, "bold")
+        ).pack(side="left", padx=(0, 14))
+
+        tk.Checkbutton(
+            opt_frame, text="Telemetria Contínua CSV (10 Hz)", variable=telem_var,
+            command=on_toggle_telem, bg="#0f1217", fg="#a78bfa", selectcolor="#1e293b",
+            activebackground="#0f1217", activeforeground="#a78bfa", font=("Segoe UI", 8, "bold")
+        ).pack(side="left")
+
+        # Campo de nota opcional
+        note_frame = tk.Frame(win, bg="#0f1217")
+        note_frame.pack(fill="x", padx=10, pady=6)
+        tk.Label(note_frame, text="Nota / Medida Real:", font=("Segoe UI", 8, "bold"), bg="#0f1217", fg="#cbd5e1").pack(side="left")
+        note_var = tk.StringVar(value="")
+        note_entry = tk.Entry(note_frame, textvariable=note_var, font=("Consolas", 9), bg="#161a22", fg="#f8fafc", insertbackground="white")
+        note_entry.pack(side="left", fill="x", expand=True, padx=6)
+
+        def capture_tag(tag_name):
+            state.cal_logger.capture_snapshot(tag_name, state, note=note_var.get())
+            note_var.set("")
+            refresh_cal_list()
+
+        # Botões rápidos com nomes padrão de calibração
+        preset_frame = tk.LabelFrame(
+            win, text=" Marcadores Rápidos (1 clique grava Visual + Hardware + PWM + Altura) ",
+            font=("Segoe UI", 8, "bold"), bg="#0f1217", fg="#94a3b8", padx=6, pady=6
+        )
+        preset_frame.pack(fill="x", padx=10, pady=4)
+
+        for idx, (tag_code, tag_label) in enumerate(CalibrationLogger.PRESET_TAGS):
+            r, c = divmod(idx, 3)
+            bg_col = "#7f1d1d" if "MIN" in tag_code or "CHAO" in tag_code else ("#14532d" if "MAX" in tag_code or "BOLINHA" in tag_code else "#1e293b")
+            tk.Button(
+                preset_frame, text=f"{tag_code}\n({tag_label})",
+                command=lambda t=tag_code: capture_tag(t),
+                bg=bg_col, fg="#f8fafc", font=("Segoe UI", 7, "bold"),
+                relief="flat", padx=4, pady=3, width=23
+            ).grid(row=r, column=c, padx=3, pady=3, sticky="ew")
+
+        # Campo para marcador personalizado
+        custom_frame = tk.Frame(win, bg="#0f1217")
+        custom_frame.pack(fill="x", padx=10, pady=4)
+        tk.Label(custom_frame, text="Tag Personalizada:", font=("Segoe UI", 8, "bold"), bg="#0f1217", fg="#cbd5e1").pack(side="left")
+        custom_var = tk.StringVar(value="OBSERVACAO")
+        tk.Entry(custom_frame, textvariable=custom_var, width=22, font=("Consolas", 9, "bold"), bg="#161a22", fg="#38bdf8", insertbackground="white").pack(side="left", padx=6)
+        tk.Button(
+            custom_frame, text="GRAVAR LOG PERSONALIZADO",
+            command=lambda: capture_tag(custom_var.get()),
+            bg="#0284c7", fg="#ffffff", font=("Segoe UI", 8, "bold"), relief="flat", padx=10, pady=3
+        ).pack(side="left", padx=4)
+
+        # Histórico da sessão
+        lb_frame = tk.Frame(win, bg="#0f1217")
+        lb_frame.pack(fill="both", expand=True, padx=10, pady=(4, 4))
+        lb = tk.Listbox(lb_frame, font=("Consolas", 8), bg="#080a0d", fg="#e2e8f0", selectbackground="#1e3a8a", height=7)
+        lb.pack(fill="both", expand=True)
+        cal_win["listbox"] = lb
+
+        path_lbl = tk.Label(win, text="Logs salvos em sim/logs_calibracao/", font=("Consolas", 7), bg="#0f1217", fg="#64748b", anchor="w")
+        path_lbl.pack(fill="x", padx=10, pady=(0, 6))
+        cal_win["path_lbl"] = path_lbl
+        refresh_cal_list()
+
+    # Botões na barra inferior: [LINK], [BALL RST] e [LOG CAL]
     link_rect = cv.create_rectangle(134, 360, 184, 380, fill="#1e293b", outline="#475569")
     link_txt = cv.create_text(159, 370, text="LINK", font=("Segoe UI", 7, "bold"), fill="#f8fafc")
     canvas_btns.append((link_rect, link_txt, 134, 360, 184, 380, toggle_link))
@@ -724,8 +1588,12 @@ def create_tk_panel(state: SimuladorState):
     rst_txt = cv.create_text(219, 370, text="BALL RST", font=("Segoe UI", 7, "bold"), fill="#f8fafc")
     canvas_btns.append((rst_rect, rst_txt, 190, 360, 248, 380, lambda: reset_ball(state.model, state.data)))
 
+    cal_rect = cv.create_rectangle(254, 360, 314, 380, fill="#1e293b", outline="#38bdf8")
+    cal_txt = cv.create_text(284, 370, text="LOG CAL", font=("Segoe UI", 7, "bold"), fill="#38bdf8")
+    canvas_btns.append((cal_rect, cal_txt, 254, 360, 314, 380, open_calibration_window))
+
     hw_status_id = cv.create_text(
-        262, 370, text="ESP32 + PCA9685 // STANDBY", anchor="w", font=("Consolas", 8, "bold"), fill="#4ade80"
+        326, 370, text="ESP32 + PCA9685 // STANDBY", anchor="w", font=("Consolas", 8, "bold"), fill="#4ade80"
     )
     mode_badge_id = cv.create_text(
         W - 26, 370, text="MANUAL · 50Hz", anchor="e", font=("Consolas", 8, "bold"), fill="#94a3b8"
@@ -779,7 +1647,7 @@ def create_tk_panel(state: SimuladorState):
         pulses = []
         ticks = []
         for i in range(4):
-            pus, tk_val = deg_to_pca9685(degs[i], state.pwm_freq_hz)
+            pus, tk_val = deg_to_pca9685(degs[i] * PHYSICAL_SERVO_DIRS[i], state.pwm_freq_hz)
             pulses.append(pus)
             ticks.append(tk_val)
             pulse_history[i].append(pus)
@@ -813,16 +1681,47 @@ def create_tk_panel(state: SimuladorState):
             else:
                 cv.itemconfig(val_id, text=f"{v:3.0f} °/s")
 
-        # Atualiza destaque do botão AUTO LOOP e textos de status
+        # Atualiza destaque dos botões táticos e textos de status (ABB Teach & Play + Modos)
         loop_rect, loop_txt = canvas_btns[1][0], canvas_btns[1][1]
+        man_rect, man_txt = canvas_btns[2][0], canvas_btns[2][1]
+        rec_rect, rec_txt = canvas_btns[3][0], canvas_btns[3][1]
+        play_rect, play_txt = canvas_btns[4][0], canvas_btns[4][1]
+        rloop_rect, rloop_txt = canvas_btns[5][0], canvas_btns[5][1]
+
+        cv.itemconfig(loop_rect, fill="#1f242f", outline="#475569")
+        cv.itemconfig(loop_txt, text="AUTO LOOP")
+        cv.itemconfig(man_rect, fill="#1f242f", outline="#475569")
+        cv.itemconfig(man_txt, text="MANOBRA")
+        cv.itemconfig(rec_rect, fill="#1f242f", outline="#475569")
+        cv.itemconfig(rec_txt, text="GRAVAR")
+        cv.itemconfig(play_rect, fill="#1f242f", outline="#475569")
+        cv.itemconfig(play_txt, text=f"PLAY ({len(state.routine.waypoints)})" if state.routine.has_routine else "PLAY")
+
+        if state.routine.loop_enabled:
+            cv.itemconfig(rloop_rect, fill="#1e3a8a", outline="#60a5fa")
+            cv.itemconfig(rloop_txt, text="LOOP ∞")
+        else:
+            cv.itemconfig(rloop_rect, fill="#1f242f", outline="#475569")
+            cv.itemconfig(rloop_txt, text="LOOP 1x")
+
         if state.auto_loop:
             cv.itemconfig(loop_rect, fill="#991b1b", outline="#f87171")
             cv.itemconfig(loop_txt, text="STOP LOOP")
             cv.itemconfig(mode_badge_id, text=f"AUTO LOOP #{state.loop_ctrl.cycle_count}", fill="#f87171")
+        elif state.maneuver_mode:
+            cv.itemconfig(man_rect, fill="#7c2d12", outline="#fb923c")
+            cv.itemconfig(man_txt, text="STOP")
+            cv.itemconfig(mode_badge_id, text="MANOBRA · 8mm", fill="#fb923c")
+        elif state.routine.playing:
+            cv.itemconfig(play_rect, fill="#065f46", outline="#34d399")
+            cv.itemconfig(play_txt, text="STOP ■")
+            cv.itemconfig(mode_badge_id, text=f"PLAY · {state.routine.current_stage}", fill="#34d399")
+        elif state.routine.recording:
+            cv.itemconfig(rec_rect, fill="#991b1b", outline="#ef4444")
+            cv.itemconfig(rec_txt, text=f"PARAR ● {len(state.routine.raw_waypoints)}")
+            cv.itemconfig(mode_badge_id, text=f"REC ABB · {len(state.routine.raw_waypoints)} PTS", fill="#ef4444")
         else:
-            cv.itemconfig(loop_rect, fill="#1f242f", outline="#475569")
-            cv.itemconfig(loop_txt, text="AUTO LOOP")
-            cv.itemconfig(mode_badge_id, text="MANUAL · SAFE", fill="#38bdf8")
+            cv.itemconfig(mode_badge_id, text="MANUAL · 8mm", fill="#38bdf8")
 
         cv.itemconfig(
             hw_status_id,
@@ -843,6 +1742,23 @@ def create_tk_panel(state: SimuladorState):
             if len(pts) >= 4:
                 cv.coords(trace_lines[i], *pts)
 
+        state.cal_logger.log_telemetry_tick(state)
+        if state.open_cal_requested:
+            state.open_cal_requested = False
+            open_calibration_window()
+        if cal_win["win"] is not None and cal_win["live_lbl"] is not None:
+            try:
+                if cal_win["win"].winfo_exists():
+                    hw_d = state.hardware_safe_angles()
+                    gz_mm = (fk_grip_xyz(*hw_d[:3])[2] - Z_FLOOR) * 1000.0
+                    cal_win["live_lbl"].config(
+                        text=f"Vis: ({degs[0]:+.1f}, {degs[1]:+.1f}, {degs[2]:+.1f}, {degs[3]:+.1f})  |  "
+                             f"PWM: ({pulses[0]:.0f}, {pulses[1]:.0f}, {pulses[2]:.0f}, {pulses[3]:.0f})us  |  "
+                             f"Alt: {gz_mm:.1f}mm"
+                    )
+            except Exception:
+                pass
+
         state.gui_dirty = False
 
     def on_close():
@@ -855,7 +1771,7 @@ def create_tk_panel(state: SimuladorState):
 def main():
     parser = argparse.ArgumentParser(description="Simulador e Gêmeo Digital do Braço Robótico 4-DOF (MG90 + PCA9685)")
     parser.add_argument("--desafio", action="store_true", help="Inicia diretamente no modo Loop de pegar e soltar a bolinha")
-    parser.add_argument("--port", type=str, default="", help="Porta Serial do ESP32 (ex: COM3)")
+    parser.add_argument("--port", type=str, default="COM4", help="Porta Serial do ESP32 (padrão: COM4)")
     parser.add_argument("--no-gui", action="store_true", help="Executa sem o painel lateral Tkinter (apenas MuJoCo Viewer)")
     parser.add_argument("--duration", type=float, default=0.0, help="Tempo máximo em segundos (0 = ilimitado)")
     parser.add_argument("xml", nargs="?", default=XML_DEFAULT, help="Caminho para o modelo MJCF (padrão: models/arm.xml)")
@@ -880,9 +1796,20 @@ def main():
         elif keycode in (ord("G"), ord("g")):
             state.move_to_ball_ik()
             print("[Simulador] Braco posicionado sobre a bolinha (Cinematica Inversa).")
+        elif keycode in (ord("M"), ord("m")):
+            state.toggle_maneuver()
+            print(f"[Simulador] Manobra coordenada: {'ATIVADA' if state.maneuver_mode else 'PARADA'}")
+        elif keycode in (ord("T"), ord("t")):
+            state.toggle_record_routine()
+        elif keycode in (ord("P"), ord("p")):
+            state.toggle_play_routine()
+        elif keycode in (ord("O"), ord("o")):
+            state.toggle_routine_loop()
+        elif keycode in (ord("C"), ord("c")):
+            state.open_cal_requested = True
         elif keycode in (ord("0"), ord("Z"), ord("z"), ord("N"), ord("n")):
             state.reset_zero_mockup()
-            print("[Simulador] Pose Zero de Calibracao (0.0 deg = 1500 us / tick 307 = view_mockup.py).")
+            print("[Simulador] HOME (0.0 deg = 1500 us / tick 307).")
         elif keycode == ord("1"):
             state.set_mode(False)
             state.manual_target_deg[0] -= STEP_KEY_DEG
@@ -926,7 +1853,9 @@ def main():
     print("=" * 72)
     print("Pose Zero (0.0 graus = 1500 us = tick 307 @ 50Hz): Identica ao view_mockup.py")
     print("Atalhos na janela 3D:")
-    print("  [Z / 0] Calibrar todas as juntas em 0.0 graus (Pose view_mockup.py)")
+    print("  [Z / 0] Ir para HOME (0.0 graus = 1500 us = view_mockup.py)")
+    print("  [T / P] Gravar rotina manual ABB [T] | Executar rotina [P] | Loop [O]")
+    print("  [C]     Abrir janela de Logs de Calibracao (J1..J4 MIN/MAX, Chao, CSV)")
     print("  [L]     Alternar Modo Desafio (Loop Pegar/Soltar Bolinha) <-> Modo Manual")
     print("  [R]     Reposicionar a bolinha no centro")
     print("  [G]     Ir ate a bolinha automaticamente (Cinematica Inversa)")
@@ -966,6 +1895,10 @@ def main():
             for _ in range(steps):
                 state.step_controller(dt_phys)
                 mujoco.mj_step(model, data)
+
+            # Envia 1 atualização por frame (até 50 Hz) mantendo proteção física de 30 mm em todos os modos
+            hardware_deg = state.hardware_safe_angles()
+            state.esp32.stream_joints_deg(hardware_deg)
 
             viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_INERTIA] = 0
             viewer.opt.geomgroup[4] = 0

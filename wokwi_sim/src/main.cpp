@@ -42,14 +42,15 @@ static const float MG90_MAX_US    = 2400.0f; // +90° da junta (180° no mostrad
 
 // Limites angulares operacionais seguros das juntas (calibrados contra colisão com o solo no MuJoCo):
 //   J1 Base:     [-90.0°, +90.0°] -> [ 544 us .. 2400 us]
-//   J2 Ombro:    [-72.0°, +60.0°] -> [ 735 us .. 2100 us]
-//   J3 Cotovelo: [-35.0°, +65.0°] -> [1128 us .. 2150 us]
+//   J2 Ombro:    [-76.0°, +60.0°] -> [ 690 us .. 2100 us]
+//   J3 Cotovelo: [-19.0°, +30.0°] -> [1298 us .. 1800 us]
 //   J4 Garra:    [  0.0°, +38.0°] -> [1500 us .. 1880 us]
-static float jointMinDeg[NUM_JOINTS] = {-90.0f, -72.0f, -35.0f,  0.0f};
-static float jointMaxDeg[NUM_JOINTS] = {+90.0f, +60.0f, +65.0f, +38.0f};
+static float jointMinDeg[NUM_JOINTS] = {-90.0f, -76.0f, -19.0f,  0.0f};
+static float jointMaxDeg[NUM_JOINTS] = {+90.0f, +60.0f, +30.0f, +38.0f};
 
 static float j3MinSafeForJ2(float j2Deg) {
-  float val = 0.0051f * (j2Deg * j2Deg) - 0.520f * j2Deg - 35.2f;
+  if (j2Deg >= -36.0f) return jointMinDeg[2];
+  float val = 0.00946f * (j2Deg * j2Deg) - 0.1579f * j2Deg - 36.96f;
   return constrain(val, jointMinDeg[2], jointMaxDeg[2]);
 }
 

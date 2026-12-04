@@ -102,7 +102,7 @@ flowchart TD
 
 ### Referencia de Calibracao Fisica (`0.0°` = Pose `view_mockup.py`)
 
-Para garantir correspondência exata entre o robô físico e o modelo virtual, a montagem mecânica dos chifres (*horns*) dos servos MG90 é realizada com todos os canais energizados em **`0.0°` (`1500 µs` / `Tick 307` em 12 bits a `50 Hz`)**, reproduzindo a geometria de [`sim/view_mockup.py`](sim/view_mockup.py):
+Para montar ou reposicionar os chifres (*horns*), use o botão **MONTAR** no painel do `sim/simulador.py` ou pressione `Z`. O simulador leva suas juntas para zero e envia `MONTAGEM` ao ESP32, que aplica diretamente **`1500 µs` (Tick 307 a `50 Hz`) nos quatro canais**, sem offsets nem filtro anti-solo. Com os servos energizados nessa posição, ajuste os horns para corresponder à geometria de [`sim/view_mockup.py`](sim/view_mockup.py):
 
 | Canal PCA9685 | Pino Wokwi | Junta no Modelo | Eixo | Pose Fisica de Montagem em `0.0°` (`1500 µs` / `Tick 307`) |
 |:---:|:---:|---|:---:|---|
@@ -114,6 +114,22 @@ Para garantir correspondência exata entre o robô físico e o modelo virtual, a
 ---
 
 ## Envelope de Seguranca Anti-Colisao e Limites de Sinais (MuJoCo e ESP32)
+
+### Modo de calibração física (J3/J4)
+
+Para comparar o gêmeo digital com o robô real, o simulador está configurado para permitir que **J3 (cotovelo)** e **J4 (garra)** percorram `-90° a +90°`. No controle manual, J3 não recebe a compensação automática anti-solo; assim é possível identificar e registrar o ângulo em que o conjunto real toca o chão. O modelo MuJoCo usa as mesmas faixas para que o movimento visual acompanhe os testes.
+
+Esta é uma configuração de ensaio: a proteção anti-solo foi suspensa no simulador, e poses podem atravessar o chão ou causar interpenetração entre peças virtuais. O firmware do ESP32 não foi alterado por esta calibração; os limites e proteções embarcados permanecem os definidos em `firmware/src/main.cpp`. Após os ensaios, use as medições para estabelecer novos limites e restaurar a margem de segurança adequada.
+
+### Margem do chão para alvos da garra
+
+O MuJoCo mantém a margem visual anterior de `13.5 mm` para seus alvos de cinemática inversa. Ao transmitir o AUTO LOOP ao hardware, o simulador calcula uma pose equivalente com pelo menos **30 mm de altura da garra acima do plano do chão** (`Z_FLOOR + 0.030 m`). Assim, a trajetória exibida preserva a referência visual anterior, enquanto os ângulos transmitidos ao ESP32 usam a margem maior. A garra física pode não alcançar a bolinha nessa configuração.
+
+O botão **MANOBRA** (ou a tecla `M`) ativa uma sequência cíclica coordenada que varre a base entre `-90°` e `+90°`, explora ombro e cotovelo dentro do envelope cinemático e abre/fecha a garra em `±80°`. O MuJoCo mostra a trajetória; a saída enviada ao hardware é recalculada com margem de 30 mm e suavizada com limites de velocidade e aceleração. Sliders e modo manual continuam enviando os ângulos escolhidos diretamente, também com rampa de saída.
+
+O simulador inverte o comando do cotovelo J3 para compensar a orientação física do servo. O firmware ESP32 mantém sua conversão interna atual; no Wokwi, o sentido do J3 permanece direto para acompanhar essa compensação do simulador.
+
+Durante essa calibração, o limite lógico da garra J4 foi ampliado para `-90°..+90°` no simulador, firmware ESP32 e Wokwi. Isso remove o antigo clamp de `0°..38°`; a articulação visual ligada no MJCF também segue essa faixa.
 
 Embora um servomotor MG90 isolado aceite comandos entre `-90.0°` (`544 µs`) e `+90.0°` (`2400 µs`), a montagem mecânica em cadeia serial impõe duas classes de restrições físicas:
 1. **Limites Individuais por Junta**: Evitam interferência mecânica entre elos adjacentes, batente de fim de curso dos dedos da garra e colisão do Elo 1 com o solo em inclinações reversas extremas.
@@ -138,7 +154,7 @@ $$T_{\text{on}}(\theta_j) = \begin{cases} 1500 + \dfrac{\theta_j}{90^\circ}\,(24
 | **J1 Base** | `servo_j1_base` | `-90.0°` | `0.0°` | `+90.0°` | `544 µs .. 2400 µs` | `111 .. 492` | Curso nominal do servo MG90 em giro livre $Z$ |
 | **J2 Ombro** | `servo_j2_ombro` | `-72.0°` | `0.0°` | `+60.0°` | `735 µs .. 2100 µs` | `151 .. 430` | Curso frontal até coleta no solo (`-72°`) e limite traseiro do Elo 1 (`+60°`) |
 | **J3 Cotovelo** | `servo_j3_cotovelo` | `-35.0°` | `0.0°` | `+65.0°` | `1128 µs .. 2150 µs` | `231 .. 440` | Limite inferior na pose neutra (`-35°`) e recolhimento superior (`+65°`) |
-| **J4 Garra** | `servo_j4_garra` | `0.0°` | `0.0°` | `+38.0°` | `1500 µs .. 1880 µs` | `307 .. 385` | Fechamento completo sem sobre-torque nas engrenagens (`0°`) até abertura total (`+38°`) |
+| **J4 Garra** | `servo_j4_garra` | `-90.0°` | `0.0°` | `+90.0°` | `544 µs .. 2400 µs` | `111 .. 492` | Faixa lógica completa habilitada para ensaio; verificar limites mecânicos da garra |
 
 ### 2. Lei de Restricao Cinematica Acoplada ($J_3 \ge J_{3,\min}(J_2)$)
 
@@ -221,14 +237,14 @@ pip install -r requirements.txt
 
 | Tecla | Acao no Simulador |
 |:---:|---|
-| `Z` ou `0` | Calibra imediatamente todas as 4 juntas em `0.0°` (`1500 µs` / `Tick 307`) e envia `ZERO` ao ESP32 |
+| `Z` ou `0` | Ativa a posição de montagem: juntas em `0.0°`, envia `MONTAGEM` (1500 µs diretos por canal) ao ESP32 |
 | `L` | Alterna em tempo real entre **Modo Manual** e **Modo Desafio (Loop Pick-and-Drop)** |
 | `R` | Reposiciona a esfera na zona central de coleta com velocidade nula |
 | `G` | Calcula a Cinemática Inversa 3D para a posição atual da esfera e move o braço até ela |
 | `1` / `2` | Decrementa / incrementa **J1 Base** em passos de `2.5°` |
 | `3` / `4` | Decrementa / incrementa **J2 Ombro** em passos de `2.5°` (com compensação anti-solo automática em J3) |
 | `5` / `6` | Decrementa / incrementa **J3 Cotovelo** em passos de `2.5°` (respeitando $J_3 \ge J_{3,\min}(J_2)$) |
-| `7` / `8` | Fecha / abre **J4 Garra** em passos de `2.0°` dentro da faixa `[0.0°, +38.0°]` |
+| `7` / `8` | Decrementa / incrementa **J4 Garra** em passos de `2.0°` dentro da faixa `[-90.0°, +90.0°]` |
 
 </details>
 
@@ -280,7 +296,8 @@ Para executar a co-simulação **MuJoCo + Wokwi no VS Code**:
 
 | Comando Serial | Exemplo | Resposta / Comportamento no ESP32 |
 |---|---|---|
-| `ZERO` ou `0` | `ZERO` | Posiciona todas as 4 juntas em `0.0°` (`1500 µs` / `Tick 307`) para calibração de montagem |
+| `MONTAGEM` | `MONTAGEM` | Aplica `1500 µs` diretamente nos quatro canais para posicionar os servos durante a montagem dos horns, ignorando offsets e filtro anti-solo |
+| `ZERO` ou `0` | `ZERO` | Posiciona as juntas em `0.0°` usando a conversão angular configurada |
 | `STATUS` ou `?` | `STATUS` | Imprime tabela formatada com ângulo (`deg`), pulso (`us`), tick (`0..4095`) e estado I2C |
 | `j1,j2,j3,j4` | `0,-45,20,25` | Aplica ângulos em graus (com clamping anti-colisão) e imprime telemetria detalhada |
 | `S:j1,j2,j3,j4` | `S:0.0,-70.7,26.1,1.0` | Comando de *streaming* contínuo (`30 Hz`) enviado pelo MuJoCo (silencioso para baixa latência) |
