@@ -1,15 +1,20 @@
-"""Simulador interativo realista da Célula Robótica 4-DOF (Servos MG90 + PCA9685 + ESP32) no MuJoCo.
+"""Simulador interativo realista do braço robótico 4-DOF (Servos MG90 + PCA9685 + ESP32) no MuJoCo.
 
-Célula Industrial WEG by Schutz (Tudo em Azul):
-1. Máquina CNC (`maquina_cnc.stl`): Ponto de processo onde o robô leva o Motor WEG (`motor_weg.stl`).
-2. Esteira Industrial Azul: O robô deposita o Motor WEG no início da esteira após o processo na CNC;
-   a esteira desloca o motor linearmente até a outra extremidade do alcance do robô.
-3. Pallet Industrial Azul: O robô coleta o Motor WEG na saída da esteira e o deposita sobre o pallet,
-   reiniciando o processo em loop contínuo de demonstração.
+Funcionalidades:
+1. Calibração em Zero Graus (idêntica ao sim/view_mockup.py):
+   - Em 0.0° (pulso de 1500 us / tick 307 no PCA9685 a 50 Hz), todas as 4 juntas ficam
+     exatamente na pose de montagem do `view_mockup.py`.
+2. Modo Manual com sensibilidade reduzida e suavização de velocidade dos servos MG90:
+   - Exibe em tempo real para cada junta: Ângulo (°), Pulso (us) e Tick PWM 12-bit (0..4095) do PCA9685.
+   - Ponte Serial USB em tempo real (115200 baud) para enviar os sinais diretamente ao ESP32.
+3. Modo Desafio (Loop infinito Pick-and-Drop):
+   - Localiza a bolinha no chão em tempo real, calcula a Cinemática Inversa 3D exata,
+   - Abre a garra, desce até a bolinha, fecha a garra com física real de contato,
+   - Levanta a bolinha, gira a base até a próxima zona e solta a bolinha no chão em loop contínuo.
 
 Uso:
   python sim/simulador.py                   # Abre em Modo Manual + Painel MG90/PCA9685
-  python sim/simulador.py --desafio         # Já inicia executando o Loop CNC -> Esteira -> Pallet
+  python sim/simulador.py --desafio         # Já inicia executando o Loop de pegar e soltar a bolinha
   python sim/simulador.py --port COM3       # Conecta ao ESP32 na porta COM3 em tempo real
   python sim/simulador.py --no-gui          # Usa apenas a janela 3D do MuJoCo (sem painel Tkinter)
 """
@@ -40,12 +45,6 @@ import mujoco
 import mujoco.viewer
 
 import socket
-
-try:
-    from ml_collision_avoidance import MLPCollisionShield
-    ML_SHIELD = MLPCollisionShield()
-except Exception:
-    ML_SHIELD = None
 
 try:
     import serial
@@ -105,8 +104,6 @@ def clamp_safe_workspace(j1_deg: float, j2_deg: float, j3_deg: float, j4_deg: fl
     """Aplica os limites individuais das 4 juntas e a restrição cinemática acoplada (J2, J3)
     contra colisão com o solo.
     """
-    if use_ml and ML_SHIELD is not None and ML_SHIELD.loaded:
-        return ML_SHIELD.project_safe_joints(j1_deg, j2_deg, j3_deg, j4_deg, safety_margin_mm=1.2)
     j1 = max(J1_MIN_DEG, min(J1_MAX_DEG, float(j1_deg)))
     j2 = max(J2_MIN_DEG, min(J2_MAX_DEG, float(j2_deg)))
     j3 = max(J3_MIN_DEG, min(J3_MAX_DEG, float(j3_deg)))
@@ -195,45 +192,23 @@ def solve_ik_3d(x: float, y: float, z: float,
         j2 = theta_D - phi1 - beta
         j1_d, j2_d, j3_d = math.degrees(j1), math.degrees(j2), math.degrees(j3)
         if J1_MIN_DEG <= j1_d <= J1_MAX_DEG and J2_MIN_DEG <= j2_d <= J2_MAX_DEG and J3_MIN_DEG <= j3_d <= J3_MAX_DEG:
-            _, cj2, cj3, _ = clamp_safe_workspace(j1_d, j2_d, j3_d, 0.0, use_ml=False)
+            _, cj2, cj3, _ = clamp_safe_workspace(j1_d, j2_d, j3_d, 0.0)
             score = j2_d
             if best is None or score < best[0]:
                 best = (score, j1_d, cj2, cj3)
     return best[1:] if best else None
 
 
-def _find_workpiece_body_id(model: mujoco.MjModel) -> int:
-    for name in ("motor_weg", "bolinha"):
-        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
-        if bid >= 0:
-            return bid
-    return -1
-
-
-def _find_workpiece_joint_id(model: mujoco.MjModel) -> int:
-    for name in ("motor_free", "bolinha_free"):
-        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
-        if jid >= 0:
-            return jid
-    return -1
-
-
-def set_workpiece_pose(model: mujoco.MjModel, data: mujoco.MjData, pos, yaw_deg: float = -72.86):
-    """Posiciona o Motor WEG com orientação vertical alinhada ao ângulo yaw_deg e velocidade zero."""
-    jnt_id = _find_workpiece_joint_id(model)
-    if jnt_id >= 0:
-        qpos_adr = model.jnt_qposadr[jnt_id]
-        qvel_adr = model.jnt_dofadr[jnt_id]
-        half_yaw = math.radians(yaw_deg) * 0.5
-        data.qpos[qpos_adr : qpos_adr + 3] = pos
-        data.qpos[qpos_adr + 3 : qpos_adr + 7] = [math.cos(half_yaw), 0.0, 0.0, math.sin(half_yaw)]
-        data.qvel[qvel_adr : qvel_adr + 6] = 0.0
-
-
 def reset_ball(model: mujoco.MjModel, data: mujoco.MjData, pos=BALL_SPAWN_POS):
-    """Reposiciona o Motor WEG suavemente na estação inicial com velocidade zero."""
-    set_workpiece_pose(model, data, pos, yaw_deg=-72.86)
-    mujoco.mj_forward(model, data)
+    """Reposiciona a bolinha suavemente no chão com velocidade zero."""
+    ball_jnt_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "bolinha_free")
+    if ball_jnt_id >= 0:
+        qpos_adr = model.jnt_qposadr[ball_jnt_id]
+        qvel_adr = model.jnt_dofadr[ball_jnt_id]
+        data.qpos[qpos_adr : qpos_adr + 3] = pos
+        data.qpos[qpos_adr + 3 : qpos_adr + 7] = [1.0, 0.0, 0.0, 0.0]
+        data.qvel[qvel_adr : qvel_adr + 6] = 0.0
+        mujoco.mj_forward(model, data)
 
 
 class ESP32SerialBridge:
@@ -263,6 +238,7 @@ class ESP32SerialBridge:
         return self.ser is not None and self.ser.is_open
 
     def try_auto_connect_wokwi(self) -> bool:
+        """Se desconectado e o Wokwi estiver rodando no VS Code (porta TCP 4000 em IPv6 ::1 ou IPv4), conecta direto!"""
         if self.is_connected or not self.auto_wokwi:
             return self.is_connected
         now = time.time()
@@ -343,6 +319,7 @@ class ESP32SerialBridge:
         self.status_msg = "Desconectado"
 
     def poll_incoming(self):
+        """Lê respostas enviadas pelo ESP32 via Socket (Wokwi) ou Serial USB e imprime no terminal."""
         if not self.is_connected:
             return
         try:
@@ -351,6 +328,7 @@ class ESP32SerialBridge:
                 try:
                     data = self.sock.recv(4096)
                     if data == b"":
+                        # Conexão fechada pelo Wokwi (ex: parou a simulação)
                         self.disconnect()
                         return
                     raw = data.decode("utf-8", errors="replace")
@@ -417,58 +395,28 @@ class ESP32SerialBridge:
 
 
 class PickAndDropLoopController:
-    """Máquina de estados para a Célula Industrial em Loop Contínuo:
-    1. Pega o Motor WEG e leva até a Máquina CNC (maquina_cnc.stl)
-    2. Motor WEG recebe o processo industrial na Máquina CNC
-    3. Robô retira o Motor WEG da CNC e o coloca no início da Esteira
-    4. A Esteira desloca o Motor WEG até a outra extremidade do robô
-    5. O robô pega o Motor WEG no fim da Esteira e o coloca no Pallet
-    """
+    """Máquina de estados para o desafio de pegar a bolinha e soltar no chão em loop."""
 
-    GRIP_OPEN_DEG = 34.0
-    GRIP_CLOSED_DEG = 5.0
-    HOVER_DZ = 0.025
+    DROP_ZONES_J1 = [40.0, -40.0, 0.0]  # Esquerda (+40°), Direita (-40°), Centro (0°)
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData):
         self.model = model
         self.data = data
-        self.ball_id = _find_workpiece_body_id(model)
-        self.motor_jnt_id = _find_workpiece_joint_id(model)
-        self.grip_site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "grip_center")
-        self.cnc_ponteira_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "cnc_ponteira")
-        self.friso_ids = [
-            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"friso_{i}")
-            for i in range(1, 7)
-        ]
-        self.friso_base_x = [-0.045, -0.027, -0.009, 0.009, 0.027, 0.045]
-        self.belt_offset = 0.0
-
-        # Pré-calcula as soluções analíticas de Cinemática Inversa 3D com folga sólida sobre os plates
-        self.ik_cnc_grasp = solve_ik_3d(STATION_CNC_POS[0], STATION_CNC_POS[1], STATION_CNC_POS[2] + GRASP_CLEARANCE_DZ)
-        self.ik_cnc_hover = solve_ik_3d(STATION_CNC_POS[0], STATION_CNC_POS[1], STATION_CNC_POS[2] + self.HOVER_DZ)
-
-        self.ik_conv_in_grasp = solve_ik_3d(STATION_CONV_IN_POS[0], STATION_CONV_IN_POS[1], STATION_CONV_IN_POS[2] + GRASP_CLEARANCE_DZ)
-        self.ik_conv_in_hover = solve_ik_3d(STATION_CONV_IN_POS[0], STATION_CONV_IN_POS[1], STATION_CONV_IN_POS[2] + self.HOVER_DZ)
-
-        self.ik_conv_out_grasp = solve_ik_3d(STATION_CONV_OUT_POS[0], STATION_CONV_OUT_POS[1], STATION_CONV_OUT_POS[2] + GRASP_CLEARANCE_DZ)
-        self.ik_conv_out_hover = solve_ik_3d(STATION_CONV_OUT_POS[0], STATION_CONV_OUT_POS[1], STATION_CONV_OUT_POS[2] + self.HOVER_DZ)
-
-        self.ik_pallet_grasp = solve_ik_3d(STATION_PALLET_POS[0], STATION_PALLET_POS[1], STATION_PALLET_POS[2] + GRASP_CLEARANCE_DZ)
-        self.ik_pallet_hover = solve_ik_3d(STATION_PALLET_POS[0], STATION_PALLET_POS[1], STATION_PALLET_POS[2] + self.HOVER_DZ)
-
+        self.ball_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "bolinha")
         self.cycle_count = 0
+        self.zone_idx = 0
         self.phase_idx = 0
         self.phase_time = 0.0
         self.phase_duration = 0.8
         self.start_ctrl_deg = np.zeros(4)
         self.target_ctrl_deg = np.zeros(4)
-        self.motor_state = "pallet"  # 'gripper', 'cnc', 'conv_in', 'conveyor_moving', 'conv_out', 'pallet'
+        self.sol_hover = (0.0, -52.0, 21.0)
+        self.sol_grasp = (0.0, -73.0, 27.0)
+        self.drop_j1 = 40.0
         self.status_text = "Pronto"
 
     def start(self):
         self.phase_idx = 0
-        set_workpiece_pose(self.model, self.data, STATION_PALLET_POS, yaw_deg=self.ik_pallet_grasp[0])
-        self.motor_state = "pallet"
         self._prepare_next_cycle()
 
     def _current_ctrl_deg(self) -> np.ndarray:
@@ -488,6 +436,14 @@ class PickAndDropLoopController:
 
     def _prepare_next_cycle(self):
         self.cycle_count += 1
+        self._ensure_ball_reachable()
+        cur_j1 = self.sol_grasp[0]
+        candidate = self.DROP_ZONES_J1[self.zone_idx % len(self.DROP_ZONES_J1)]
+        if abs(candidate - cur_j1) < 15.0:
+            self.zone_idx += 1
+            candidate = self.DROP_ZONES_J1[self.zone_idx % len(self.DROP_ZONES_J1)]
+        self.drop_j1 = candidate
+        self.zone_idx += 1
         self._enter_phase(1)
 
     def _enter_phase(self, phase: int):
@@ -495,130 +451,40 @@ class PickAndDropLoopController:
         self.phase_time = 0.0
         self.start_ctrl_deg = self._current_ctrl_deg()
 
-        # 12 fases com separação entre giro aéreo (hover) e descida vertical (grasp):
         if phase == 1:
-            # Desce no Pallet com a garra aberta e fecha no final para coletar o Motor WEG
-            j1, j2, j3 = self.ik_pallet_grasp
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_CLOSED_DEG])
-            self.phase_duration = 0.85
-            self.motor_state = "pallet"
-            self.status_text = f"Ciclo #{self.cycle_count} · 1/6 Coletando Motor WEG no Pallet"
+            self._ensure_ball_reachable()
+            j1, j2, j3 = self.sol_hover
+            self.target_ctrl_deg = np.array([j1, j2, j3, 32.0])
+            self.phase_duration = 0.90
+            self.status_text = f"Ciclo #{self.cycle_count} · 1/6 Aproximando por cima (garra aberta)"
         elif phase == 2:
-            # Sobe do Pallet e gira por cima até a Máquina CNC (hover CNC)
-            j1, j2, j3 = self.ik_cnc_hover
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_CLOSED_DEG])
-            self.phase_duration = 1.15
-            self.motor_state = "gripper"
-            self.status_text = f"Ciclo #{self.cycle_count} · 1/6 Levando Motor WEG até a Máquina CNC"
+            self._ensure_ball_reachable()
+            j1, j2, j3 = self.sol_grasp
+            self.target_ctrl_deg = np.array([j1, j2, j3, 32.0])
+            self.phase_duration = 0.75
+            self.status_text = f"Ciclo #{self.cycle_count} · 2/6 Descendo até a bolinha"
         elif phase == 3:
-            # Desce verticalmente posicionando o Motor WEG na bancada da Máquina CNC
-            j1, j2, j3 = self.ik_cnc_grasp
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_CLOSED_DEG])
-            self.phase_duration = 0.75
-            self.motor_state = "gripper"
-            self.status_text = f"Ciclo #{self.cycle_count} · 1/6 Posicionando Motor WEG na Máquina CNC"
+            j1, j2, j3 = self.sol_grasp
+            self.target_ctrl_deg = np.array([j1, j2, j3, 1.0])
+            self.phase_duration = 0.65
+            self.status_text = f"Ciclo #{self.cycle_count} · 3/6 Fechando a garra (pegando bolinha)"
         elif phase == 4:
-            # Abre a garra e recua levemente acima enquanto a Máquina CNC executa o processo
-            j1, j2, j3 = self.ik_cnc_hover
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_OPEN_DEG])
-            self.phase_duration = 1.05
-            self.motor_state = "cnc"
-            self.status_text = f"Ciclo #{self.cycle_count} · 2/6 Máquina CNC executando processo no Motor WEG"
+            j1 = self.sol_grasp[0]
+            self.target_ctrl_deg = np.array([j1, -15.0, 10.0, 1.0])
+            self.phase_duration = 0.95
+            self.status_text = f"Ciclo #{self.cycle_count} · 4/6 Levantando a bolinha"
         elif phase == 5:
-            # Desce na CNC e fecha a garra para retirar o Motor WEG processado
-            j1, j2, j3 = self.ik_cnc_grasp
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_CLOSED_DEG])
-            self.phase_duration = 0.70
-            self.motor_state = "cnc"
-            self.status_text = f"Ciclo #{self.cycle_count} · 3/6 Retirando Motor WEG processado da CNC"
+            self.target_ctrl_deg = np.array([self.drop_j1, -45.0, 22.0, 1.0])
+            self.phase_duration = 1.05
+            self.status_text = f"Ciclo #{self.cycle_count} · 5/6 Levando para zona ({self.drop_j1:+.0f}°)"
         elif phase == 6:
-            # Sobe da CNC e gira até acima do início da Esteira (hover CONV_IN)
-            j1, j2, j3 = self.ik_conv_in_hover
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_CLOSED_DEG])
-            self.phase_duration = 0.80
-            self.motor_state = "gripper"
-            self.status_text = f"Ciclo #{self.cycle_count} · 3/6 Levando Motor WEG para a Esteira"
+            self.target_ctrl_deg = np.array([self.drop_j1, -45.0, 22.0, 32.0])
+            self.phase_duration = 0.50
+            self.status_text = f"Ciclo #{self.cycle_count} · 6/6 Soltando a bolinha no chão!"
         elif phase == 7:
-            # Desce verticalmente e apoia o Motor WEG no início da Esteira
-            j1, j2, j3 = self.ik_conv_in_grasp
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_CLOSED_DEG])
-            self.phase_duration = 0.70
-            self.motor_state = "gripper"
-            self.status_text = f"Ciclo #{self.cycle_count} · 3/6 Colocando Motor WEG no início da Esteira"
-        elif phase == 8:
-            # Abre a garra depositando na Esteira; Esteira desloca o motor até a outra extremidade
-            # enquanto o robô sobe e vai aguardar na saída da Esteira (hover CONV_OUT)
-            j1, j2, j3 = self.ik_conv_out_hover
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_OPEN_DEG])
-            self.phase_duration = 1.45
-            self.motor_state = "conveyor_moving"
-            self.status_text = f"Ciclo #{self.cycle_count} · 4/6 Esteira deslocando Motor WEG até a outra extremidade"
-        elif phase == 9:
-            # Motor chegou na outra extremidade da Esteira: robô desce e fecha a garra para pegá-lo
-            j1, j2, j3 = self.ik_conv_out_grasp
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_CLOSED_DEG])
-            self.phase_duration = 0.75
-            self.motor_state = "conv_out"
-            self.status_text = f"Ciclo #{self.cycle_count} · 5/6 Pegando Motor WEG na extremidade da Esteira"
-        elif phase == 10:
-            # Levanta da Esteira e gira por cima até acima do Pallet (hover PALLET)
-            j1, j2, j3 = self.ik_pallet_hover
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_CLOSED_DEG])
-            self.phase_duration = 0.85
-            self.motor_state = "gripper"
-            self.status_text = f"Ciclo #{self.cycle_count} · 6/6 Levando Motor WEG para o Pallet"
-        elif phase == 11:
-            # Desce verticalmente e apoia o Motor WEG sobre o Pallet
-            j1, j2, j3 = self.ik_pallet_grasp
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_CLOSED_DEG])
-            self.phase_duration = 0.75
-            self.motor_state = "gripper"
-            self.status_text = f"Ciclo #{self.cycle_count} · 6/6 Colocando Motor WEG no Pallet"
-        elif phase == 12:
-            # Abre a garra no Pallet e sobe exibindo a peça entregue no Pallet
-            j1, j2, j3 = self.ik_pallet_hover
-            self.target_ctrl_deg = np.array([j1, j2, j3, self.GRIP_OPEN_DEG])
-            self.phase_duration = 0.75
-            self.motor_state = "pallet"
-            self.status_text = f"Ciclo #{self.cycle_count} · 6/6 Motor WEG entregue no Pallet!"
-
-    def _update_environment_and_workpiece(self, dt: float, u: float):
-        """Atualiza o transporte físico do Motor WEG, animação dos frisos da esteira e cabeçote da CNC."""
-        if self.cnc_ponteira_id >= 0:
-            if self.phase_idx == 4:
-                stroke = 0.0080 * math.sin(math.pi * u)
-                self.model.geom_pos[self.cnc_ponteira_id, 2] = 0.038 - stroke
-            else:
-                self.model.geom_pos[self.cnc_ponteira_id, 2] = 0.038
-
-        if self.motor_jnt_id < 0:
-            return
-
-        if self.motor_state == "gripper" and self.grip_site_id >= 0:
-            gpos = self.data.site_xpos[self.grip_site_id].copy()
-            gpos[2] -= 0.0018
-            cur_j1_deg = math.degrees(float(self.data.qpos[0]))
-            set_workpiece_pose(self.model, self.data, gpos, yaw_deg=cur_j1_deg)
-        elif self.motor_state == "cnc":
-            set_workpiece_pose(self.model, self.data, STATION_CNC_POS, yaw_deg=self.ik_cnc_grasp[0])
-        elif self.motor_state == "conv_in":
-            set_workpiece_pose(self.model, self.data, STATION_CONV_IN_POS, yaw_deg=0.0)
-        elif self.motor_state == "conveyor_moving":
-            u_belt = min(1.0, max(0.0, (u - 0.06) / 0.88))
-            pos = STATION_CONV_IN_POS + u_belt * (STATION_CONV_OUT_POS - STATION_CONV_IN_POS)
-            yaw_interp = (1.0 - u_belt) * self.ik_conv_in_grasp[0] + u_belt * self.ik_conv_out_grasp[0]
-            set_workpiece_pose(self.model, self.data, pos, yaw_deg=yaw_interp)
-
-            if 0.06 <= u <= 0.94:
-                self.belt_offset = (self.belt_offset + 0.088 * dt) % 0.018
-                for idx, gid in enumerate(self.friso_ids):
-                    if gid >= 0:
-                        bx = self.friso_base_x[idx] + self.belt_offset - 0.009
-                        self.model.geom_pos[gid, 0] = bx
-        elif self.motor_state == "conv_out":
-            set_workpiece_pose(self.model, self.data, STATION_CONV_OUT_POS, yaw_deg=self.ik_conv_out_grasp[0])
-        elif self.motor_state == "pallet":
-            set_workpiece_pose(self.model, self.data, STATION_PALLET_POS, yaw_deg=self.ik_pallet_grasp[0])
+            self.target_ctrl_deg = np.array([self.drop_j1, -30.0, 15.0, 32.0])
+            self.phase_duration = 0.65
+            self.status_text = f"Ciclo #{self.cycle_count} · Bolinha quicando no chão (próximo ciclo...)"
 
     def step(self, dt: float) -> np.ndarray:
         if self.phase_idx == 0:
@@ -626,34 +492,14 @@ class PickAndDropLoopController:
 
         self.phase_time += dt
         u = min(1.0, self.phase_time / max(1e-4, self.phase_duration))
-        # Atinge o comando-alvo em 70% da fase e mantém 30% de estabilização física nos servos
-        u_move = min(1.0, u / 0.70)
-        alpha = 0.5 * (1.0 - math.cos(math.pi * u_move))
+        alpha = 0.5 * (1.0 - math.cos(math.pi * u))
         cmd_deg = self.start_ctrl_deg + alpha * (self.target_ctrl_deg - self.start_ctrl_deg)
 
-        # Arco aéreo anti-colisão planejado por Machine Learning nas transições entre estações (Fases 2, 6, 8, 10)
-        if self.phase_idx in (2, 6, 8, 10):
-            arc_lift = 14.0 * math.sin(math.pi * u_move)
-            cmd_deg[1] = min(0.0, cmd_deg[1] + arc_lift)
-
-        # Nas fases de coleta (1, 5, 9), mantém a garra aberta durante a descida e fecha nos últimos 30%
-        if self.phase_idx in (1, 5, 9):
-            if u < 0.70:
-                cmd_deg[3] = self.GRIP_OPEN_DEG
-            else:
-                u_grip = min(1.0, (u - 0.70) / 0.25)
-                cmd_deg[3] = self.GRIP_OPEN_DEG + u_grip * (self.GRIP_CLOSED_DEG - self.GRIP_OPEN_DEG)
-
-        self._update_environment_and_workpiece(dt, u)
-
         if u >= 1.0:
-            cur_q_deg = np.degrees(self.data.qpos[:3])
-            pos_err = float(np.max(np.abs(cur_q_deg - self.target_ctrl_deg[:3])))
-            if pos_err < 3.2 or self.phase_time >= self.phase_duration + 0.45:
-                if self.phase_idx < 12:
-                    self._enter_phase(self.phase_idx + 1)
-                else:
-                    self._prepare_next_cycle()
+            if self.phase_idx < 7:
+                self._enter_phase(self.phase_idx + 1)
+            else:
+                self._prepare_next_cycle()
 
         return cmd_deg
 
@@ -1211,14 +1057,11 @@ class SimuladorState:
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, start_desafio: bool = False, serial_port: str = ""):
         self.model = model
         self.data = data
-        self.ball_id = _find_workpiece_body_id(model)
-        self.motor_jnt_id = _find_workpiece_joint_id(model)
-        self.grip_site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "grip_center")
+        self.ball_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "bolinha")
         self.auto_loop = start_desafio
         self.maneuver_mode = False
         self.max_deg_per_sec = 95.0
         self.pwm_freq_hz = PCA9685_FREQ_HZ
-        self.manual_holding = False
         # Começa na Pose Zero exata do view_mockup.py: [0°, 0°, 0°, 0°] (todos os servos em 1500 us / tick 307)
         self.manual_target_deg = np.array([0.0, 0.0, 0.0, 0.0], dtype=float)
         self.smoothed_deg = self.manual_target_deg.copy()
@@ -1322,19 +1165,16 @@ class SimuladorState:
         return np.array([j1, j2_safe, j3_safe, j4], dtype=float)
 
     def move_to_ball_ik(self):
-        """Posiciona os alvos manuais logo acima do Motor WEG usando Cinemática Inversa."""
+        """Posiciona os alvos manuais logo acima da bolinha usando Cinemática Inversa."""
         self.set_mode(False)
-        if self.ball_id >= 0:
-            bx, by, bz = self.data.xpos[self.ball_id]
-        else:
-            bx, by, bz = STATION_PALLET_POS
-        sol = solve_ik_3d(bx, by, max(bz, Z_FLOOR + 0.015))
+        bx, by, _ = self.data.xpos[self.ball_id]
+        sol = solve_ik_3d(bx, by, 0.0415)
         if sol is None:
             reset_ball(self.model, self.data)
-            bx, by, bz = self.data.xpos[self.ball_id]
-            sol = solve_ik_3d(bx, by, max(bz, Z_FLOOR + 0.015))
+            bx, by, _ = self.data.xpos[self.ball_id]
+            sol = solve_ik_3d(bx, by, 0.0415)
         if sol is not None:
-            self.manual_target_deg[:] = [sol[0], sol[1], sol[2], 32.0]
+            self.manual_target_deg[:] = [sol[0], sol[1], sol[2], 30.0]
             self.gui_dirty = True
 
     def reset_zero_mockup(self):
@@ -1347,29 +1187,6 @@ class SimuladorState:
             self.data.ctrl[:4] = self.last_written_ctrl
             self.esp32.send_command("ZERO")
         self.gui_dirty = True
-
-    def _step_manual_workpiece_physics(self, dt: float):
-        """Em Modo Manual, permite pegar o Motor WEG fechando a garra perto dele e ativa a esteira quando apoiado nela."""
-        if self.ball_id < 0 or self.motor_jnt_id < 0 or self.grip_site_id < 0:
-            return
-        gpos = self.data.site_xpos[self.grip_site_id]
-        mpos = self.data.xpos[self.ball_id].copy()
-        j4_deg = math.degrees(float(self.data.qpos[3]))
-        dist = float(np.linalg.norm(gpos - mpos))
-
-        if j4_deg <= 12.0 and (self.manual_holding or dist < 0.022):
-            self.manual_holding = True
-            target_pos = gpos.copy()
-            target_pos[2] -= 0.0018
-            cur_j1_deg = math.degrees(float(self.data.qpos[0]))
-            set_workpiece_pose(self.model, self.data, target_pos, yaw_deg=cur_j1_deg)
-            return
-
-        self.manual_holding = False
-        # Se o Motor WEG estiver apoiado sobre a esteira, a esteira o desloca até a extremidade de saída (+0.082)
-        if -0.045 <= mpos[0] < STATION_CONV_OUT_POS[0] and 0.122 <= mpos[1] <= 0.154 and 0.046 <= mpos[2] <= 0.060:
-            new_x = min(STATION_CONV_OUT_POS[0], mpos[0] + 0.075 * dt)
-            set_workpiece_pose(self.model, self.data, [new_x, STATION_CONV_OUT_POS[1], STATION_CONV_OUT_POS[2]], yaw_deg=-33.95)
 
     def step_controller(self, dt: float):
         if self.auto_loop:
@@ -1437,7 +1254,7 @@ def create_tk_panel(state: SimuladorState):
 
     W, H = 780, 500
     root = tk.Tk()
-    root.title("SCHUTZ CONTROLS // 4-DOF CNC + ESTEIRA + PALLET COCKPIT")
+    root.title("SCHUTZ CONTROLS // 4-DOF SERVO COCKPIT")
     root.geometry(f"{W}x{H}")
     root.configure(bg="#0b0d10")
     root.resizable(False, False)
@@ -1445,37 +1262,44 @@ def create_tk_panel(state: SimuladorState):
     cv = tk.Canvas(root, width=W, height=H, bg="#0b0d10", highlightthickness=0, bd=0)
     cv.pack(fill="both", expand=True)
 
+    # Histórico para o gráfico inferior estilo Rivatuner (últimas 120 amostras dos 4 pulsos em us)
     hist_len = 120
     pulse_history = [deque([1500.0] * hist_len, maxlen=hist_len) for _ in range(4)]
 
     # ==================== CHASSIS METÁLICO E MOLDURAS (ESTILO AFTERBURNER) ====================
+    # Moldura externa chanfrada (bevel metálico)
     cv.create_polygon(
         18, 18, 250, 18, 270, 6, 510, 6, 530, 18, W - 18, 18,
         W - 6, 30, W - 6, 336, W - 18, 348, 18, 348, 6, 336, 6, 30,
         fill="#1e222a", outline="#4b5563", width=2
     )
+    # Painel interno escuro escovado
     cv.create_polygon(
         24, 26, 252, 26, 272, 12, 508, 12, 528, 26, W - 24, 26,
         W - 14, 36, W - 14, 330, W - 24, 340, 24, 340, 14, 330, 14, 36,
         fill="#13161c", outline="#2d333f", width=1
     )
 
+    # Placa superior central chanfrada: SCHUTZ / C O N T R O L S
     cv.create_polygon(
         248, 6, 532, 6, 512, 50, 268, 50,
         fill="#222630", outline="#64748b", width=2
     )
-    cv.create_line(276, 47, 504, 47, fill="#38bdf8", width=2)
+    cv.create_line(276, 47, 504, 47, fill="#ef4444", width=2)
     cv.create_text(W // 2, 20, text="S C H U T Z", font=("Segoe UI", 13, "bold italic"), fill="#f8fafc")
-    cv.create_text(W // 2, 37, text="C N C  ·  E S T E I R A  ·  P A L L E T", font=("Consolas", 8, "bold"), fill="#38bdf8")
+    cv.create_text(W // 2, 37, text="C  O  N  T  R  O  L  S", font=("Consolas", 8, "bold"), fill="#94a3b8")
 
+    # Coluna central rebaixada para os sliders
     cv.create_rectangle(274, 56, 506, 332, fill="#0f1217", outline="#262b36", width=1)
 
     # ==================== MEDIDORES RADIAIS DUPLOS (ESQUERDA E DIREITA) ====================
     def draw_static_dial(cx, cy, r, top_tag, bot_tag):
+        # Anel metálico externo
         cv.create_oval(cx - r - 8, cy - r - 8, cx + r + 8, cy + r + 8, fill="#262b35", outline="#525b6c", width=2)
         cv.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#0c0e12", outline="#333a48", width=2)
         cv.create_oval(cx - r + 18, cy - r + 18, cx + r - 18, cy + r - 18, outline="#1e2430", width=1)
 
+        # Marcações de escala (-90° a +90° mapeados em arco de 210° a -30°)
         for deg in range(-90, 91, 6):
             ang_rad = math.radians(90.0 - deg * (120.0 / 90.0))
             ca, sa = math.cos(ang_rad), math.sin(ang_rad)
@@ -1496,10 +1320,12 @@ def create_tk_panel(state: SimuladorState):
                     font=("Consolas", 7, "bold"), fill="#94a3b8"
                 )
 
+        # Divisórias internas estilo Afterburner
         cv.create_line(cx - r + 24, cy, cx + r - 24, cy, fill="#262c38", width=1)
         cv.create_line(cx - r + 32, cy - 32, cx + r - 32, cy - 32, fill="#1c212b", width=1)
         cv.create_line(cx - r + 32, cy + 32, cx + r - 32, cy + 32, fill="#1c212b", width=1)
 
+        # Rótulos fixos
         cv.create_rectangle(cx - 42, cy - 66, cx + 42, cy - 48, fill="#171b22", outline="#2e3646")
         cv.create_text(cx, cy - 57, text=top_tag, font=("Segoe UI", 7, "bold"), fill="#94a3b8")
 
@@ -1511,6 +1337,7 @@ def create_tk_panel(state: SimuladorState):
     draw_static_dial(LCX, LCY, DR, "J1 BASE", "J2 SHOULDER")
     draw_static_dial(RCX, RCY, DR, "J3 ELBOW", "J4 GRIPPER")
 
+    # Elementos dinâmicos dos medidores (ponteiros no aro e leituras digitais)
     l_top_deg = cv.create_text(LCX - 8, LCY - 15, text="+0.0°", font=("Consolas", 15, "bold"), fill="#f8fafc")
     l_top_us = cv.create_text(LCX + 46, LCY - 12, text="1500us", font=("Consolas", 8), fill="#ef4444")
     l_bot_deg = cv.create_text(LCX - 8, LCY + 16, text="+0.0°", font=("Consolas", 15, "bold"), fill="#f8fafc")
@@ -1553,6 +1380,7 @@ def create_tk_panel(state: SimuladorState):
         cv.create_text(SX0, sy - 11, text=label, anchor="w", font=("Segoe UI", 8, "bold"), fill="#cbd5e1")
         val_id = cv.create_text(SX1, sy - 11, text="+0.0°", anchor="e", font=("Consolas", 8, "bold"), fill=accent)
 
+        # Trilho escuro e marcas segmentadas estilo Afterburner
         cv.create_rectangle(SX0, sy, SX1, sy + 10, fill="#090b0e", outline="#272c37")
         for tx in range(SX0 + 4, SX1 - 2, 6):
             cv.create_line(tx, sy + 2, tx, sy + 8, fill="#1e232d", width=1)
@@ -1594,6 +1422,7 @@ def create_tk_panel(state: SimuladorState):
         canvas_btns.append((rid, tid, bx0, by0, bx1, by1, bcmd))
 
     # ==================== BARRA DE HARDWARE & GRÁFICO DE TELEMETRIA (PARTE INFERIOR) ====================
+    # Faixa de status de hardware (estilo "Graphics Card / Driver Version" do Afterburner)
     cv.create_polygon(
         24, 354, W - 24, 354, W - 14, 364, W - 14, 386, 14, 386, 14, 364,
         fill="#161a22", outline="#333a48", width=1
@@ -1756,7 +1585,7 @@ def create_tk_panel(state: SimuladorState):
     canvas_btns.append((link_rect, link_txt, 134, 360, 184, 380, toggle_link))
 
     rst_rect = cv.create_rectangle(190, 360, 248, 380, fill="#1e293b", outline="#475569")
-    rst_txt = cv.create_text(219, 370, text="MOTOR RST", font=("Segoe UI", 7, "bold"), fill="#f8fafc")
+    rst_txt = cv.create_text(219, 370, text="BALL RST", font=("Segoe UI", 7, "bold"), fill="#f8fafc")
     canvas_btns.append((rst_rect, rst_txt, 190, 360, 248, 380, lambda: reset_ball(state.model, state.data)))
 
     cal_rect = cv.create_rectangle(254, 360, 314, 380, fill="#1e293b", outline="#38bdf8")
@@ -1770,6 +1599,7 @@ def create_tk_panel(state: SimuladorState):
         W - 26, 370, text="MANUAL · 50Hz", anchor="e", font=("Consolas", 8, "bold"), fill="#94a3b8"
     )
 
+    # Painel do osciloscópio inferior (estilo Rivatuner Monitor)
     GX0, GY0, GX1, GY1 = 14, 394, W - 14, H - 10
     GW, GH = GX1 - GX0, GY1 - GY0
     cv.create_rectangle(GX0, GY0, GX1, GY1, fill="#080a0d", outline="#2d333f", width=1)
@@ -1784,9 +1614,10 @@ def create_tk_panel(state: SimuladorState):
     trace_colors = ["#ef4444", "#38bdf8", "#a855f7", "#10b981"]
     trace_lines = [cv.create_line(GX0, (GY0 + GY1) // 2, GX1, (GY0 + GY1) // 2, fill=c, width=1.5) for c in trace_colors]
 
+    # ==================== EVENTOS DE MOUSE NO CANVAS ====================
     def on_canvas_down(event):
         x, y = event.x, event.y
-        for idx, (_, _, sy, _, _, _, _) in enumerate(slider_items):
+        for idx, (_, _, sy, _, _, _, _) in enumerate(slider_defs_meta := slider_items):
             if SX0 - 10 <= x <= SX1 + 10 and sy - 10 <= y <= sy + 18:
                 active_slider["idx"] = idx
                 set_slider_from_x(idx, x)
@@ -1807,6 +1638,7 @@ def create_tk_panel(state: SimuladorState):
     cv.bind("<B1-Motion>", on_canvas_drag)
     cv.bind("<ButtonRelease-1>", on_canvas_up)
 
+    # ==================== ATUALIZAÇÃO EM TEMPO REAL (SYNC_GUI) ====================
     def sync_gui():
         if not state.running:
             return
@@ -1820,6 +1652,7 @@ def create_tk_panel(state: SimuladorState):
             ticks.append(tk_val)
             pulse_history[i].append(pus)
 
+        # Atualiza ponteiros e leituras dos 2 medidores radiais
         update_dial_pointer(ptr_j1, LCX, LCY, DR, degs[0])
         update_dial_pointer(ptr_j2, LCX, LCY, DR, degs[1])
         update_dial_pointer(ptr_j3, RCX, RCY, DR, degs[2])
@@ -1835,6 +1668,7 @@ def create_tk_panel(state: SimuladorState):
         cv.itemconfig(r_bot_deg, text=f"{degs[3]:+5.1f}°")
         cv.itemconfig(r_bot_us, text=f"{pulses[3]:4.0f}us")
 
+        # Atualiza os 5 sliders na coluna central
         vals_now = [degs[0], degs[1], degs[2], degs[3], state.max_deg_per_sec]
         for idx, (lo, hi, sy, val_id, fill_id, knob_id, _) in enumerate(slider_items):
             v = vals_now[idx]
@@ -1871,7 +1705,7 @@ def create_tk_panel(state: SimuladorState):
             cv.itemconfig(rloop_txt, text="LOOP 1x")
 
         if state.auto_loop:
-            cv.itemconfig(loop_rect, fill="#0284c7", outline="#38bdf8")
+            cv.itemconfig(loop_rect, fill="#991b1b", outline="#f87171")
             cv.itemconfig(loop_txt, text="STOP LOOP")
             cv.itemconfig(mode_badge_id, text=f"AUTO LOOP #{state.loop_ctrl.cycle_count}", fill="#f87171")
         elif state.maneuver_mode:
@@ -1895,6 +1729,7 @@ def create_tk_panel(state: SimuladorState):
             fill="#4ade80" if state.esp32.is_connected else "#f59e0b",
         )
 
+        # Atualiza traços do osciloscópio inferior
         for i in range(4):
             pts = []
             hist = pulse_history[i]
@@ -1954,10 +1789,10 @@ def main():
     def key_callback(keycode: int):
         if keycode in (ord("L"), ord("l")):
             state.set_mode(not state.auto_loop)
-            print(f"[Simulador] Modo Loop (CNC -> Esteira -> Pallet): {'ATIVADO' if state.auto_loop else 'MANUAL'}")
+            print(f"[Simulador] Modo Desafio Loop: {'ATIVADO' if state.auto_loop else 'MANUAL'}")
         elif keycode in (ord("R"), ord("r")):
             reset_ball(model, data)
-            print("[Simulador] Motor WEG reposicionado no Pallet.")
+            print("[Simulador] Bolinha reposicionada na zona central.")
         elif keycode in (ord("G"), ord("g")):
             state.move_to_ball_ik()
             print("[Simulador] Braco posicionado sobre a bolinha (Cinematica Inversa).")
@@ -2013,10 +1848,10 @@ def main():
     except Exception:
         pass
 
-    print("=" * 76)
-    print("CELULA ROBOTICA 4-DOF WEG BY SCHUTZ (CNC + ESTEIRA + PALLET // TUDO EM AZUL)")
-    print("=" * 76)
-    print("Fluxo em Loop: Pallet -> Maquina CNC (Processo) -> Esteira (Deslocamento) -> Pallet")
+    print("=" * 72)
+    print("GEMEO DIGITAL BRACO ROBOTICO 4-DOF (ESP32 + PCA9685 + Servos MG90)")
+    print("=" * 72)
+    print("Pose Zero (0.0 graus = 1500 us = tick 307 @ 50Hz): Identica ao view_mockup.py")
     print("Atalhos na janela 3D:")
     print("  [Z / 0] Ir para HOME (0.0 graus = 1500 us = view_mockup.py)")
     print("  [T / P] Gravar rotina manual ABB [T] | Executar rotina [P] | Loop [O]")
@@ -2025,13 +1860,13 @@ def main():
     print("  [R]     Reposicionar a bolinha no centro")
     print("  [G]     Ir ate a bolinha automaticamente (Cinematica Inversa)")
     print("  [1/2]   J1 Base | [3/4] J2 Ombro | [5/6] J3 Cotovelo | [7/8] J4 Garra")
-    print("=" * 76, flush=True)
+    print("=" * 72, flush=True)
 
     with mujoco.viewer.launch_passive(model, data, key_callback=key_callback) as viewer:
-        viewer.cam.lookat[:] = [0.015, 0.095, 0.068]
-        viewer.cam.distance = 0.34
-        viewer.cam.azimuth = 132
-        viewer.cam.elevation = -27
+        viewer.cam.lookat[:] = [0.025, 0.095, 0.075]
+        viewer.cam.distance = 0.29
+        viewer.cam.azimuth = 135
+        viewer.cam.elevation = -24
         viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_INERTIA] = 0
         viewer.opt.geomgroup[4] = 0
         viewer.opt.sitegroup[4] = 0
