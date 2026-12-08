@@ -33,17 +33,17 @@
 #include <Wire.h>
 #include <math.h>
 
-// ======================= CONFIGURAÇÃO DO HARDWARE =======================
-static const uint8_t PIN_I2C_SDA = 21;
-static const uint8_t PIN_I2C_SCL = 22;
-static const uint8_t PCA9685_ADDR = 0x40;
-
-// Registradores internos do PCA9685
-static const uint8_t PCA9685_MODE1      = 0x00;
-static const uint8_t PCA9685_MODE2      = 0x01;
-static const uint8_t PCA9685_PRESCALE   = 0xFE;
-static const uint8_t PCA9685_LED0_ON_L  = 0x06;
-static const uint32_t PCA9685_OSC_CLOCK = 25000000UL; // 25 MHz
+// ======================= CONFIGURAÇÃO DO HARDWARE (4 GPIOs NATIVOS ESP32) =======================
+static const uint8_t NUM_JOINTS = 4;
+static const uint8_t JOINT_PINS[NUM_JOINTS]     = {13, 14, 26, 27}; // J1=13, J2=14, J3=26, J4=27
+static const uint8_t JOINT_LEDC_CH[NUM_JOINTS]  = {0, 1, 2, 3};
+static const uint8_t JOINT_CHANNELS[NUM_JOINTS] = {13, 14, 26, 27}; // Alias para telemetria
+static const char*   JOINT_NAMES[NUM_JOINTS]    = {
+    "J1_Base",
+    "J2_Ombro",
+    "J3_Cotovelo",
+    "J4_Garra"
+};
 
 // Parâmetros seguros do Servo MG90 (-90° a +90°)
 // Usamos 544 us a 2400 us (padrão oficial Arduino Servo.h / Wokwi) com centro em 1500 us
@@ -54,29 +54,17 @@ static const float MG90_MIN_US     = 544.0f;   // Pulso seguro para -90° (tick 
 static const float MG90_CENTER_US  = 1500.0f;  // Pulso para   0° (tick 307 — Pose do view_mockup.py)
 static const float MG90_MAX_US     = 2400.0f;  // Pulso seguro para +90° (tick ~492)
 
-// Canais dos 4 servos no PCA9685
-static const uint8_t NUM_JOINTS = 4;
-static const uint8_t JOINT_CHANNELS[NUM_JOINTS] = {0, 1, 2, 3};
-static const char*   JOINT_NAMES[NUM_JOINTS]    = {
-    "J1_Base",
-    "J2_Ombro",
-    "J3_Cotovelo",
-    "J4_Garra"
-};
-
-// Limites angulares operacionais seguros de cada junta (em graus, calibrados contra colisão no MuJoCo e limites físicos reais):
-//   J1 Base:     [-90.0°, +90.0°] -> [ 544 us .. 2400 us] -> [tick 111 .. 492]
-//   J2 Ombro:    [-76.0°, +60.0°] -> [ 690 us .. 2100 us] -> [tick 141 .. 430]
-//   J3 Cotovelo: [-19.0°, +30.0°] -> [1298 us .. 1800 us] -> [tick 266 .. 369] (Calibrado físico real)
-//   J4 Garra:    [  0.0°, +38.0°] -> [1500 us .. 1880 us] -> [tick 307 .. 385] (Fechada .. Aberta)
-static float jointMinDeg[NUM_JOINTS] = {-90.0f, -76.0f, -19.0f,  0.0f};
-static float jointMaxDeg[NUM_JOINTS] = {+90.0f, +60.0f, +30.0f, +38.0f};
+// Limites liberados (-90° a +90°) para recalibração manual do sistema anticolisão
+static float jointMinDeg[NUM_JOINTS] = {-90.0f, -90.0f, -90.0f, -90.0f};
+static float jointMaxDeg[NUM_JOINTS] = {+90.0f, +90.0f, +90.0f, +90.0f};
+static bool  floorProtectionEnabled  = false;
 static float floorPolyA              = 0.00946f;
 static float floorPolyB              = -0.1579f;
 static float floorPolyC              = -36.96f;
 static float floorPolyJ2Thresh       = -36.0f;
 
 static float j3MinSafeForJ2(float j2Deg) {
+  if (!floorProtectionEnabled) return jointMinDeg[2];
   if (j2Deg >= floorPolyJ2Thresh) return jointMinDeg[2];
   float val = floorPolyA * (j2Deg * j2Deg) + floorPolyB * j2Deg + floorPolyC;
   return constrain(val, jointMinDeg[2], jointMaxDeg[2]);
@@ -106,60 +94,34 @@ static bool        rawSlewActive            = false;
 static float       targetRawUs[NUM_JOINTS]  = {1500.0f, 1500.0f, 1500.0f, 1500.0f};
 static uint32_t    lastRawSlewMs            = 0;
 
-// ======================= DRIVER I2C NATIVO PCA9685 =======================
+// ======================= DRIVER PWM NATIVO ESP32 (LEDC 16-BIT) =======================
 
-static bool pcaWriteReg(uint8_t reg, uint8_t val) {
-  Wire.beginTransmission(PCA9685_ADDR);
-  Wire.write(reg);
-  Wire.write(val);
-  return (Wire.endTransmission() == 0);
+static void setupNativePWM(float freqHz) {
+  pwmFreqHz = constrain(freqHz, 24.0f, 200.0f);
+  for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+    ledcSetup(JOINT_LEDC_CH[j], (double)pwmFreqHz, 16);
+    ledcAttachPin(JOINT_PINS[j], JOINT_LEDC_CH[j]);
+  }
+  pcaConnected = true;
 }
 
-static uint8_t pcaReadReg(uint8_t reg) {
-  Wire.beginTransmission(PCA9685_ADDR);
-  Wire.write(reg);
-  Wire.endTransmission(false);
-  Wire.requestFrom(PCA9685_ADDR, (uint8_t)1);
-  return Wire.available() ? Wire.read() : 0;
-}
-
-static void pcaSetPWMFreq(float freqHz) {
-  freqHz = constrain(freqHz, 24.0f, 1526.0f);
-  pwmFreqHz = freqHz;
-
-  float prescaleval = ((float)PCA9685_OSC_CLOCK / (4096.0f * freqHz)) - 1.0f;
-  uint8_t prescale = (uint8_t)floorf(prescaleval + 0.5f);
-
-  // 1. Lê MODE1 atual e entra em modo SLEEP para permitir alterar PRESCALE
-  uint8_t oldmode = pcaReadReg(PCA9685_MODE1);
-  uint8_t sleepmode = (oldmode & 0x7F) | 0x10; // bit 4 SLEEP = 1
-  pcaWriteReg(PCA9685_MODE1, sleepmode);
-
-  // 2. Escreve o divisor de clock (prescaler)
-  pcaWriteReg(PCA9685_PRESCALE, prescale);
-
-  // 3. Acorda o chip: zera o bit SLEEP (bit 4) e ativa Auto-Increment (bit 5 AI=1)
-  uint8_t wakemode = (oldmode & ~0x10) | 0x20;
-  pcaWriteReg(PCA9685_MODE1, wakemode);
-  delay(5); // Aguarda oscilador estabilizar (mínimo 500 us pelo datasheet)
-
-  // 4. Reinicia os timers PWM com Auto-Increment ativo
-  pcaWriteReg(PCA9685_MODE1, wakemode | 0x80); // bit 7 RESTART = 1
-  delay(5);
-
-  // 5. Configura saídas em Totem-Pole (Push-Pull, OUTDRV=1), essencial para servos!
-  pcaWriteReg(PCA9685_MODE2, 0x04);
+static void writeJointPulseUsNative(uint8_t j, float pulseUs) {
+  if (j >= NUM_JOINTS) return;
+  float periodUs = 1000000.0f / pwmFreqHz;
+  uint32_t duty = (uint32_t)lroundf((pulseUs / periodUs) * 65535.0f);
+  ledcWrite(JOINT_LEDC_CH[j], constrain(duty, 0UL, 65535UL));
 }
 
 static void pcaSetChannelPWM(uint8_t channel, uint16_t onTick, uint16_t offTick) {
-  uint8_t reg = PCA9685_LED0_ON_L + 4 * channel;
-  Wire.beginTransmission(PCA9685_ADDR);
-  Wire.write(reg);
-  Wire.write(onTick & 0xFF);
-  Wire.write((onTick >> 8) & 0x0F);
-  Wire.write(offTick & 0xFF);
-  Wire.write((offTick >> 8) & 0x0F);
-  pcaConnected = (Wire.endTransmission() == 0);
+  (void)onTick;
+  for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+    if (JOINT_CHANNELS[j] == channel) {
+      float periodUs = 1000000.0f / pwmFreqHz;
+      float pulseUs  = ((float)offTick / 4096.0f) * periodUs;
+      writeJointPulseUsNative(j, pulseUs);
+      return;
+    }
+  }
 }
 
 // ======================= CONVERSÃO ÂNGULO <-> PULSO <-> TICK =======================
@@ -326,25 +288,16 @@ static void runDiagnosticSweep() {
 }
 
 static void printStatusTable() {
-  uint8_t m1 = pcaReadReg(PCA9685_MODE1);
-  uint8_t m2 = pcaReadReg(PCA9685_MODE2);
-  Serial.println(F("\n==================== STATUS DO ROBO (ESP32 + PCA9685) ===================="));
-  Serial.printf("I2C PCA9685 (0x40): %s | Frequencia PWM: %.1f Hz (Periodo: %.0f us)\n",
-                pcaConnected ? "CONECTADO" : "SEM RESPOSTA (verifique SDA=21, SCL=22)",
-                pwmFreqHz, 1000000.0f / pwmFreqHz);
-  Serial.printf("Registradores: MODE1=0x%02X (%s, %s) | MODE2=0x%02X (%s)\n",
-                m1,
-                (m1 & 0x10) ? "ALERTA: EM SLEEP" : "OSCILADOR ATIVO",
-                (m1 & 0x20) ? "AUTO-INC ON" : "AUTO-INC OFF",
-                m2,
-                (m2 & 0x04) ? "TOTEM-POLE (CORRETO)" : "OPEN-DRAIN");
+  Serial.println(F("\n==================== STATUS DO ROBO (ESP32 GPIOs NATIVOS) ===================="));
+  Serial.printf("PWM Nativo LEDC (16-bit) | Frequencia: %.1f Hz (Periodo: %.0f us) | Anti-chao: %s\n",
+                pwmFreqHz, 1000000.0f / pwmFreqHz, floorProtectionEnabled ? "ON" : "OFF (LIBERADO)");
   Serial.println(F("--------------------------------------------------------------------------"));
-  Serial.println(F("Junta         | Canal | Angulo (graus) | Pulso (us) | Tick PWM (12b) | Dir/Off"));
+  Serial.println(F("Junta         | GPIO  | Angulo (graus) | Pulso (us) | Tick (12b eq) | Dir/Off"));
   Serial.println(F("--------------------------------------------------------------------------"));
   for (uint8_t j = 0; j < NUM_JOINTS; j++) {
-    Serial.printf("%-13s |  CH%u  |    %+7.2f deg |  %7.1f us |    %4u / 4095 | %+.0f / %+.1f\n",
+    Serial.printf("%-13s | GP%-2u  |    %+7.2f deg |  %7.1f us |    %4u / 4095 | %+.0f / %+.1f\n",
                   JOINT_NAMES[j],
-                  JOINT_CHANNELS[j],
+                  JOINT_PINS[j],
                   currentDeg[j],
                   currentUs[j],
                   currentTick[j],
@@ -458,12 +411,12 @@ static void processSerialCommand(String line) {
   if (upper.startsWith("FREQ:")) {
     float f = line.substring(5).toFloat();
     if (f >= 24.0f && f <= 200.0f) {
-      pcaSetPWMFreq(f);
-      // Recalcula os ticks de todas as juntas para a nova frequência mantendo os ângulos atuais
+      setupNativePWM(f);
+      // Recalcula os pulsos de todas as juntas para a nova frequência mantendo os ângulos atuais
       for (uint8_t j = 0; j < NUM_JOINTS; j++) {
         setJointAngleDeg(j, currentDeg[j]);
       }
-      Serial.printf("[OK] Frequencia do PCA9685 ajustada para %.1f Hz e ticks recalculados.\n", pwmFreqHz);
+      Serial.printf("[OK] Frequencia PWM nativa ajustada para %.1f Hz.\n", pwmFreqHz);
       printStatusTable();
     }
     return;
@@ -562,21 +515,15 @@ void setup() {
   Serial.begin(115200);
   delay(300);
 
-  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  Wire.setClock(400000); // I2C Fast Mode (400 kHz)
-
-  // Inicializa o PCA9685 em 50 Hz e posiciona os 4 servos em 0.0° (Pose do view_mockup.py)
-  pcaWriteReg(PCA9685_MODE1, 0x00);
-  pcaSetPWMFreq(50.0f);
+  // Inicializa PWM nativo nos 4 GPIOs (13, 14, 26, 27) a 50 Hz e posiciona em 0.0°
+  setupNativePWM(50.0f);
   moveAllToZeroPose();
 
   Serial.println(F("\n=========================================================================="));
-  Serial.println(F("  BRACO ROBOTICO 4-DOF — FIRMWARE ESP32 + PCA9685 (CALIBRACAO & GEMEOS)"));
+  Serial.println(F("  BRACO ROBOTICO 4-DOF — FIRMWARE ESP32 GPIOs NATIVOS (13, 14, 26, 27)"));
   Serial.println(F("=========================================================================="));
-  Serial.println(F(">> MODO CALIBRACAO ATIVO: Todos os 4 servos foram colocados em 0.0 graus"));
-  Serial.println(F("   (Pulso = 1500 us | Tick PCA9685 = 307 / 4095 @ 50 Hz)."));
-  Serial.println(F(">> Monte as pecas exatamente como no `python sim/view_mockup.py`."));
-  Serial.println(F(">> Comandos Serial (115200): ZERO | STATUS | j1,j2,j3,j4 | US:... | PWM:..."));
+  Serial.println(F(">> MODO CALIBRACAO ATIVO (-90..+90 deg liberados, anti-chao OFF)"));
+  Serial.println(F("   Todos os 4 servos em 0.0 deg (1500 us @ 50 Hz)."));
   printStatusTable();
 }
 

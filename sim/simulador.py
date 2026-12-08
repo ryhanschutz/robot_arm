@@ -65,14 +65,14 @@ HARDWARE_FLOOR_CLEARANCE = 0.008    # Mesma margem física fiel ao gêmeo digita
 BALL_SPAWN_POS = np.array([0.02355, 0.1558, 0.0410])
 ROUTINE_FILE = os.path.join(HERE, "rotina_abb.json")
 CALIBRATION_DIR = os.path.join(HERE, "logs_calibracao")
-HOME_POSE_DEG = np.array([0.0, 0.0, 0.0, 0.0], dtype=float)
+HOME_POSE_DEG = np.array([0.0, 0.0, 0.0, -90.0], dtype=float)
 
-# Limites operacionais seguros de cada junta (evitam colisão mecânica entre elos e contra a base/chão)
-J1_MIN_DEG, J1_MAX_DEG = -90.0, 90.0   # Base: 544 us .. 2400 us (tick 111 .. 492)
-J2_MIN_DEG, J2_MAX_DEG = -76.0, 60.0   # Ombro: 690 us .. 2100 us (tick 141 .. 430) — alcança próximo ao solo
-J3_MIN_DEG, J3_MAX_DEG = -19.0, 30.0   # Cotovelo: limites físicos reais medidos [-19.0°, +30.0°]
-GARRA_MIN_DEG = 0.0                    # Garra fechada (0.0° = 1500 us / tick 307 = view_mockup.py)
-GARRA_MAX_DEG = 38.0                   # Garra aberta (+38.0° = 1880 us / tick 385)
+# Limites liberados (-90° a +90°) para controle direto no hardware sem filtro
+J1_MIN_DEG, J1_MAX_DEG = -90.0, 90.0
+J2_MIN_DEG, J2_MAX_DEG = -90.0, 90.0
+J3_MIN_DEG, J3_MAX_DEG = -90.0, 90.0
+GARRA_MIN_DEG = -90.0
+GARRA_MAX_DEG = 90.0
 
 JOINT_MIN_DEGS = (J1_MIN_DEG, J2_MIN_DEG, J3_MIN_DEG, GARRA_MIN_DEG)
 JOINT_MAX_DEGS = (J1_MAX_DEG, J2_MAX_DEG, J3_MAX_DEG, GARRA_MAX_DEG)
@@ -100,10 +100,8 @@ def j3_min_safe_for_j2(j2_deg: float) -> float:
 
 
 def clamp_safe_workspace(j1_deg: float, j2_deg: float, j3_deg: float, j4_deg: float,
-                         enforce_floor: bool = True):
-    """Aplica os limites individuais das 4 juntas e a restrição cinemática acoplada (J2, J3)
-    contra colisão com o solo.
-    """
+                         enforce_floor: bool = False):
+    """Aplica apenas os limites de -90°..+90° (sem filtro anti-solo)."""
     j1 = max(J1_MIN_DEG, min(J1_MAX_DEG, float(j1_deg)))
     j2 = max(J2_MIN_DEG, min(J2_MAX_DEG, float(j2_deg)))
     j3 = max(J3_MIN_DEG, min(J3_MAX_DEG, float(j3_deg)))
@@ -377,20 +375,18 @@ class ESP32SerialBridge:
             self.disconnect()
 
     def stream_joints_deg(self, degs):
-        """Envia S:j1,j2,j3,j4 em até 50 Hz (a cada 20 ms) quando há mudança, sem congestionar a UART."""
+        """Envia US:u1,u2,u3,u4 direto para o ESP32 (sem rampa/filtro), igual ao teste_gpio13.py."""
         if not self.is_connected:
             self.try_auto_connect_wokwi()
             if not self.is_connected:
                 return
         self.poll_incoming()
-        now = time.time()
-        cmd = f"S:{degs[0]:.1f},{degs[1]:.1f},{degs[2]:.1f},{degs[3]:.1f}\n"
-        changed = (cmd != self.last_sent_cmd)
-        min_interval = 0.020 if changed else 0.500
-        if (now - self.last_send_time) < min_interval:
+        pus = [deg_to_pca9685(degs[i] * PHYSICAL_SERVO_DIRS[i])[0] for i in range(4)]
+        cmd = f"US:{pus[0]:.1f},{pus[1]:.1f},{pus[2]:.1f},{pus[3]:.1f}\n"
+        if cmd == self.last_sent_cmd:
             return
-        self.last_send_time = now
         self.last_sent_cmd = cmd
+        self.last_send_time = time.time()
         self.send_command(cmd)
 
 
@@ -1062,8 +1058,8 @@ class SimuladorState:
         self.maneuver_mode = False
         self.max_deg_per_sec = 95.0
         self.pwm_freq_hz = PCA9685_FREQ_HZ
-        # Começa na Pose Zero exata do view_mockup.py: [0°, 0°, 0°, 0°] (todos os servos em 1500 us / tick 307)
-        self.manual_target_deg = np.array([0.0, 0.0, 0.0, 0.0], dtype=float)
+        # Começa com a garra fechada (-90°) para ficar idêntico ao gêmeo digital
+        self.manual_target_deg = np.array([0.0, 0.0, 0.0, -90.0], dtype=float)
         self.smoothed_deg = self.manual_target_deg.copy()
         self.last_written_ctrl = np.radians(self.smoothed_deg)
         self.data.ctrl[:4] = self.last_written_ctrl.copy()
@@ -1071,7 +1067,7 @@ class SimuladorState:
         self.maneuver_ctrl = ManeuverController()
         self.routine = ABBRoutineManager()
         self.cal_logger = CalibrationLogger()
-        self.calibration_unclamped = False
+        self.calibration_unclamped = True
         self.open_cal_requested = False
         self.grip_site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "grip_center")
         self.esp32 = ESP32SerialBridge(port=serial_port)
@@ -1141,28 +1137,8 @@ class SimuladorState:
         self.gui_dirty = True
 
     def hardware_safe_angles(self):
-        """Garante ao robô físico pelo menos 8 mm de folga acima do piso (exceto no modo ensaio)."""
-        degs = self.smoothed_deg
-        if self.calibration_unclamped and not (self.auto_loop or self.maneuver_mode or self.routine.playing):
-            return degs
-        j1, j2, j3, j4 = float(degs[0]), float(degs[1]), float(degs[2]), float(degs[3])
-        gx, gy, gz = fk_grip_xyz(j1, j2, j3)
-        z_min = Z_FLOOR + HARDWARE_FLOOR_CLEARANCE
-        if gz >= z_min:
-            return degs
-
-        safe = solve_ik_3d(gx, gy, z_min, floor_clearance=HARDWARE_FLOOR_CLEARANCE)
-        if safe is not None and abs(safe[0] - j1) < 15.0:
-            return np.array([j1, safe[1], safe[2], j4], dtype=float)
-
-        # Fallback contínuo caso o ponto esteja fora da zona da IK analítica
-        j3_safe = j3
-        while j3_safe < J3_MAX_DEG and fk_grip_xyz(j1, j2, j3_safe)[2] < z_min:
-            j3_safe = min(J3_MAX_DEG, j3_safe + 0.5)
-        j2_safe = j2
-        while j2_safe < J2_MAX_DEG and fk_grip_xyz(j1, j2_safe, j3_safe)[2] < z_min:
-            j2_safe = min(J2_MAX_DEG, j2_safe + 0.5)
-        return np.array([j1, j2_safe, j3_safe, j4], dtype=float)
+        """Retorna os ângulos diretos para o hardware (sem filtro anti-solo)."""
+        return self.smoothed_deg
 
     def move_to_ball_ik(self):
         """Posiciona os alvos manuais logo acima da bolinha usando Cinemática Inversa."""
@@ -1223,24 +1199,8 @@ class SimuladorState:
                         self.manual_target_deg[i] = viewer_deg[i]
                 self.gui_dirty = True
 
-            enforce = not self.calibration_unclamped
-            clamped_target = np.array(
-                clamp_safe_workspace(*self.manual_target_deg, enforce_floor=enforce), dtype=float
-            )
-            if np.any(np.abs(clamped_target - self.manual_target_deg) > 1e-3):
-                self.gui_dirty = True
-            self.manual_target_deg[:] = clamped_target
-
-            max_step = self.max_deg_per_sec * dt
-            for i in range(4):
-                err = self.manual_target_deg[i] - self.smoothed_deg[i]
-                if abs(err) <= max_step:
-                    self.smoothed_deg[i] = self.manual_target_deg[i]
-                else:
-                    self.smoothed_deg[i] += math.copysign(max_step, err)
-
-            # Proteção visual anti-solo + limites articulares reais no gêmeo digital
-            self.smoothed_deg[:] = clamp_safe_workspace(*self.smoothed_deg, enforce_floor=enforce)
+            self.manual_target_deg[:] = np.clip(self.manual_target_deg, -90.0, 90.0)
+            self.smoothed_deg[:] = self.manual_target_deg[:]
             self.last_written_ctrl = np.radians(self.smoothed_deg)
             self.data.ctrl[:4] = self.last_written_ctrl
             if self.routine.recording:

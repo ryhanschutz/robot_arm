@@ -346,6 +346,12 @@ class SafeRawServoOwner:
     def set_target_joint(self, idx: int, new_us: float):
         clamped = max(SAFE_MIN_US, min(SAFE_MAX_US, float(new_us)))
         self.target_us[idx] = round(clamped, 1)
+        self.current_us[idx] = self.target_us[idx]
+        cmd = f"US:{self.current_us[0]:.1f},{self.current_us[1]:.1f},{self.current_us[2]:.1f},{self.current_us[3]:.1f}"
+        if cmd != self.last_tx_str:
+            self._send_line(cmd)
+            self.last_tx_str = cmd
+            self.last_tx_time = time.time()
 
     def nudge_joint(self, idx: int, delta_us: float):
         self.set_target_joint(idx, self.target_us[idx] + delta_us)
@@ -364,29 +370,8 @@ class SafeRawServoOwner:
                 self.set_target_joint(j, self.current_us[j] + self.up_dir_j3 * 60.0)
 
     def step_tick(self):
-        """Interpola suavemente em passos limitados (<= 250 us/s) e mantém heartbeat."""
-        now = time.time()
-        dt = min(0.06, max(0.001, now - self.last_step_time))
-        self.last_step_time = now
+        """Mantém leitura RX sem rampa artificial travando os servos."""
         self.poll_rx()
-
-        max_step = MAX_SLEW_US_PER_SEC * dt
-        moved = False
-        for i in range(4):
-            err = self.target_us[i] - self.current_us[i]
-            if abs(err) > 0.2:
-                moved = True
-                if abs(err) <= max_step:
-                    self.current_us[i] = self.target_us[i]
-                else:
-                    self.current_us[i] += math.copysign(max_step, err)
-
-        cmd = f"RAWUS:{self.current_us[0]:.1f},{self.current_us[1]:.1f},{self.current_us[2]:.1f},{self.current_us[3]:.1f}"
-        if (moved and (now - self.last_tx_time) >= 0.025) or ((now - self.last_tx_time) >= 0.40):
-            if cmd != self.last_tx_str or (now - self.last_tx_time) >= 0.40:
-                self._send_line(cmd)
-                self.last_tx_str = cmd
-                self.last_tx_time = now
 
     def safe_park_and_close(self):
         """Guard-proof homing: sobe primeiro J2/J3 para limpar obstáculos/mesa e depois centraliza J1/J4."""
