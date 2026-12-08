@@ -71,17 +71,24 @@ static const char*   JOINT_NAMES[NUM_JOINTS]    = {
 //   J4 Garra:    [  0.0°, +38.0°] -> [1500 us .. 1880 us] -> [tick 307 .. 385] (Fechada .. Aberta)
 static float jointMinDeg[NUM_JOINTS] = {-90.0f, -76.0f, -19.0f,  0.0f};
 static float jointMaxDeg[NUM_JOINTS] = {+90.0f, +60.0f, +30.0f, +38.0f};
+static float floorPolyA              = 0.00946f;
+static float floorPolyB              = -0.1579f;
+static float floorPolyC              = -36.96f;
+static float floorPolyJ2Thresh       = -36.0f;
 
 static float j3MinSafeForJ2(float j2Deg) {
-  if (j2Deg >= -36.0f) return jointMinDeg[2];
-  float val = 0.00946f * (j2Deg * j2Deg) - 0.1579f * j2Deg - 36.96f;
+  if (j2Deg >= floorPolyJ2Thresh) return jointMinDeg[2];
+  float val = floorPolyA * (j2Deg * j2Deg) + floorPolyB * j2Deg + floorPolyC;
   return constrain(val, jointMinDeg[2], jointMaxDeg[2]);
 }
 
-// Direção (+1 ou -1) e offset fino de calibração (em graus) por junta
+// Direção (+1 ou -1), centro real (us) e ganho (us/grau) calibráveis por junta
 // J3 Cotovelo invertido (-1.0) para alinhar a rotação física real com o modelo 3D do MuJoCo
-static float jointDir[NUM_JOINTS]    = {+1.0f, +1.0f, -1.0f, +1.0f};
-static float jointOffset[NUM_JOINTS] = { 0.0f,  0.0f,  0.0f,  0.0f};
+static float jointDir[NUM_JOINTS]          = {+1.0f, +1.0f, -1.0f, +1.0f};
+static float jointOffset[NUM_JOINTS]       = { 0.0f,  0.0f,  0.0f,  0.0f};
+static float jointCenterUs[NUM_JOINTS]     = {1500.0f, 1500.0f, 1500.0f, 1500.0f};
+static float jointUsPerDegPos[NUM_JOINTS]  = {10.0f,   10.0f,   10.0f,   10.0f};
+static float jointUsPerDegNeg[NUM_JOINTS]  = {10.6222f, 10.6222f, 10.6222f, 10.6222f};
 
 // Estado atual das 4 juntas
 static float    pwmFreqHz               = 50.0f;
@@ -90,6 +97,14 @@ static float    currentUs[NUM_JOINTS]   = {1500.0f, 1500.0f, 1500.0f, 1500.0f};
 static uint16_t currentTick[NUM_JOINTS] = {307, 307, 307, 307};
 static bool     pcaConnected            = false;
 static bool     verboseTelemetry        = true;
+
+// Modo RAWUS suavizado para calibração segura de bancada (<= 280 us/s ~ 0.49 rad/s)
+static const float RAW_SAFE_MIN_US          = 500.0f;
+static const float RAW_SAFE_MAX_US          = 2500.0f;
+static float       rawMaxUsPerSec           = 280.0f;
+static bool        rawSlewActive            = false;
+static float       targetRawUs[NUM_JOINTS]  = {1500.0f, 1500.0f, 1500.0f, 1500.0f};
+static uint32_t    lastRawSlewMs            = 0;
 
 // ======================= DRIVER I2C NATIVO PCA9685 =======================
 
@@ -169,15 +184,62 @@ static float jointDegToPulseUs(uint8_t j, float deg) {
   float effectiveDeg = (jointDir[j] * clampedDeg) + jointOffset[j];
   effectiveDeg = constrain(effectiveDeg, MG90_MIN_DEG, MG90_MAX_DEG);
 
-  // Mapeamento linear assimétrico seguro em torno do centro 1500 us (0°):
-  // -90° -> 544 us | 0° -> 1500 us | +90° -> 2400 us
-  float pulseUs = MG90_CENTER_US;
+  float cUs = jointCenterUs[j];
+  float pulseUs = cUs;
   if (effectiveDeg >= 0.0f) {
-    pulseUs = MG90_CENTER_US + (effectiveDeg / 90.0f) * (MG90_MAX_US - MG90_CENTER_US);
+    pulseUs = cUs + effectiveDeg * jointUsPerDegPos[j];
   } else {
-    pulseUs = MG90_CENTER_US + (effectiveDeg / 90.0f) * (MG90_CENTER_US - MG90_MIN_US);
+    pulseUs = cUs + effectiveDeg * jointUsPerDegNeg[j];
   }
-  return constrain(pulseUs, MG90_MIN_US, MG90_MAX_US);
+  return constrain(pulseUs, RAW_SAFE_MIN_US, RAW_SAFE_MAX_US);
+}
+
+static float rawPulseToApproxDeg(uint8_t j, float pulseUs) {
+  float cUs = jointCenterUs[j];
+  float du = pulseUs - cUs;
+  float gain = (du >= 0.0f) ? jointUsPerDegPos[j] : jointUsPerDegNeg[j];
+  if (fabsf(gain) < 1e-3f) gain = 10.0f;
+  return ((du / gain) - jointOffset[j]) * jointDir[j];
+}
+
+static void applyRawPulseImmediate(uint8_t j, float pulseUs) {
+  if (j >= NUM_JOINTS) return;
+  float u = constrain(pulseUs, RAW_SAFE_MIN_US, RAW_SAFE_MAX_US);
+  currentUs[j]   = u;
+  currentTick[j] = pulseUsToTick(u);
+  currentDeg[j]  = rawPulseToApproxDeg(j, u);
+  pcaSetChannelPWM(JOINT_CHANNELS[j], 0, currentTick[j]);
+}
+
+static void stepRawSlew() {
+  if (!rawSlewActive) return;
+  uint32_t now = millis();
+  uint32_t elapsedMs = now - lastRawSlewMs;
+  if (elapsedMs < 20) return;
+  lastRawSlewMs = now;
+
+  float dt = (float)elapsedMs * 0.001f;
+  if (dt > 0.05f) dt = 0.05f;
+  float maxStep = rawMaxUsPerSec * dt;
+  bool stillMoving = false;
+
+  for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+    float err = targetRawUs[j] - currentUs[j];
+    if (fabsf(err) <= 0.25f) {
+      if (fabsf(err) > 0.01f) {
+        applyRawPulseImmediate(j, targetRawUs[j]);
+      }
+    } else {
+      stillMoving = true;
+      float nextUs = (fabsf(err) <= maxStep)
+                       ? targetRawUs[j]
+                       : (currentUs[j] + ((err > 0.0f) ? maxStep : -maxStep));
+      applyRawPulseImmediate(j, nextUs);
+    }
+  }
+  if (!stillMoving) {
+    rawSlewActive = false;
+  }
 }
 
 /**
@@ -315,14 +377,64 @@ static void processSerialCommand(String line) {
 
   // Posição dedicada para montagem dos horns: 1500 us em cada servo, sem offsets/filtros.
   if (upper == "MONTAGEM" || upper == "ASSEMBLY") {
+    rawSlewActive = false;
     moveAllToAssemblyPose();
     Serial.println(F("[OK] POSICAO DE MONTAGEM: 1500 us aplicados diretamente nos 4 canais."));
     printStatusTable();
     return;
   }
 
+  // Modo RAWUS de calibração segura de bancada (sem clamp angular antigo, com rampa <= 280 us/s)
+  if (upper.startsWith("RAWUS:")) {
+    float vals[4];
+    if (parseFourFloats(line.substring(6).c_str(), vals)) {
+      for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+        targetRawUs[j] = constrain(vals[j], RAW_SAFE_MIN_US, RAW_SAFE_MAX_US);
+      }
+      if (!rawSlewActive) {
+        lastRawSlewMs = millis();
+        rawSlewActive = true;
+      }
+      Serial.printf("RAWACK:%.1f,%.1f,%.1f,%.1f\n",
+                    targetRawUs[0], targetRawUs[1], targetRawUs[2], targetRawUs[3]);
+    }
+    return;
+  }
+
+  if (upper == "RAWSTOP") {
+    for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+      targetRawUs[j] = currentUs[j];
+    }
+    rawSlewActive = false;
+    Serial.printf("RAWSTATE:%.1f,%.1f,%.1f,%.1f|%u,%u,%u,%u|0\n",
+                  currentUs[0], currentUs[1], currentUs[2], currentUs[3],
+                  currentTick[0], currentTick[1], currentTick[2], currentTick[3]);
+    return;
+  }
+
+  if (upper == "RAWSTATUS") {
+    Serial.printf("RAWSTATE:%.1f,%.1f,%.1f,%.1f|%u,%u,%u,%u|%d\n",
+                  currentUs[0], currentUs[1], currentUs[2], currentUs[3],
+                  currentTick[0], currentTick[1], currentTick[2], currentTick[3],
+                  rawSlewActive ? 1 : 0);
+    return;
+  }
+
+  if (upper == "PARK") {
+    for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+      targetRawUs[j] = jointCenterUs[j];
+    }
+    if (!rawSlewActive) {
+      lastRawSlewMs = millis();
+      rawSlewActive = true;
+    }
+    Serial.println(F("[OK] PARK: Retornando suavemente ao centro seguro (<= 280 us/s)..."));
+    return;
+  }
+
   // 1. Comando HOME / ZERO (calibração inicial igual ao view_mockup.py)
   if (upper == "HOME" || upper == "CASA" || upper == "ZERO" || upper == "0" || upper == "RESET") {
+    rawSlewActive = false;
     moveAllToZeroPose();
     Serial.println(F("[OK] Todos os 4 servos posicionados em 0.0 deg (1500 us / tick 307) — Pose view_mockup.py"));
     printStatusTable();
@@ -387,6 +499,7 @@ static void processSerialCommand(String line) {
 
   // 6. Comando US:u1,u2,u3,u4 (pulsos diretos em microssegundos)
   if (upper.startsWith("US:")) {
+    rawSlewActive = false;
     float vals[4];
     if (parseFourFloats(line.substring(3).c_str(), vals)) {
       for (uint8_t j = 0; j < NUM_JOINTS; j++) {
@@ -403,6 +516,7 @@ static void processSerialCommand(String line) {
 
   // 7. Comando PWM:t1,t2,t3,t4 (ticks diretos de 12 bits 0..4095)
   if (upper.startsWith("PWM:")) {
+    rawSlewActive = false;
     float vals[4];
     if (parseFourFloats(line.substring(4).c_str(), vals)) {
       for (uint8_t j = 0; j < NUM_JOINTS; j++) {
@@ -419,6 +533,7 @@ static void processSerialCommand(String line) {
   const char* payload = isStream ? line.c_str() + 2 : line.c_str();
   float degs[4];
   if (parseFourFloats(payload, degs)) {
+    rawSlewActive = false;
     for (uint8_t j = 0; j < NUM_JOINTS; j++) {
       setJointAngleDeg(j, degs[j]);
     }
@@ -466,6 +581,7 @@ void setup() {
 }
 
 void loop() {
+  stepRawSlew();
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
     if (c == '\n' || c == '\r') {

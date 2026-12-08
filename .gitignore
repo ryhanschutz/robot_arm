@@ -78,3 +78,16 @@ sim/experiments/render_j1.py
 # ==================== VIDEOS BRUTOS ====================
 Mídia.MOV
 *.MOV
+
+# ==================== CELULA CNC (IGNORADO) ====================
+*cnc*
+prints/celula_cnc/
+docs/images/vistas_celula_cnc.png
+
+# ==================== APRESENTACOES, DIAGRAMAS E ROTEIROS ====================
+docs/presentation/
+docs/presentation_technical/
+docs/images/mujoco_gallery/
+sim/render_portfolio.py
+*ROTEIRO*
+*roteiro*
